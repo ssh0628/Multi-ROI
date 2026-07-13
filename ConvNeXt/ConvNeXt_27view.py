@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
@@ -321,7 +322,33 @@ def save_config() -> None:
     )
 
 
-def main():
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train one fixed 27-view ConvNeXt configuration.")
+    parser.add_argument("--npy_dir", default=NPY_DIR)
+    parser.add_argument("--save_dir", default=SAVE_DIR)
+    parser.add_argument("--crop_method", default=ROI_CROP_METHOD, choices=ROI_CROP_METHODS)
+    parser.add_argument("--loss", default=LOSS_NAME, choices=("ce", "wce", "focal"))
+    parser.add_argument("--seed", default=RANDOM_SEED, type=int)
+    parser.add_argument(
+        "--evaluate_test",
+        action="store_true",
+        help="Evaluate the sampled test split after training. Keep disabled while selecting models.",
+    )
+    return parser.parse_args()
+
+
+def main(args=None):
+    if args is None:
+        args = parse_args()
+
+    global NPY_DIR, SAVE_DIR, LOG_PATH, ROI_CROP_METHOD, LOSS_NAME, RANDOM_SEED
+    NPY_DIR = args.npy_dir
+    SAVE_DIR = args.save_dir
+    LOG_PATH = os.path.join(SAVE_DIR, "train_log.csv")
+    ROI_CROP_METHOD = args.crop_method
+    LOSS_NAME = args.loss
+    RANDOM_SEED = args.seed
+
     if ROI_CROP_METHOD not in ROI_CROP_METHODS:
         raise ValueError(f"Unsupported ROI_CROP_METHOD: {ROI_CROP_METHOD}")
     if LOSS_NAME not in {"ce", "wce", "focal"}:
@@ -518,6 +545,10 @@ def main():
             if patience_counter >= PATIENCE:
                 print(f"Early Stopping triggered at Epoch {epoch + 1}")
                 break
+
+    if not args.evaluate_test:
+        print("[Test] Skipped. Use total_test.py only after model selection is complete.")
+        return
 
     best_test_path = os.path.join(SAVE_DIR, "best_val_macro_f1.pth")
     print(f"\n[Test] Loading best Macro F1 model from {best_test_path}")

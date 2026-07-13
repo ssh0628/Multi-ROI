@@ -16,8 +16,10 @@ from torchvision import transforms
 
 try:
     from .roi_crops import ROI_CROP_METHODS, apply_roi_crop
+    from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
 except ImportError:
     from roi_crops import ROI_CROP_METHODS, apply_roi_crop
+    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
 
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -26,6 +28,17 @@ IMG_SIZE = 224
 DROP_MIN_SIDE = 20
 EXT_RATIO = 1.5
 OFFSET_RATIO = 0.1
+
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    value = str(value).strip().lower()
+    if value in ("true", "1", "yes", "y"):
+        return True
+    if value in ("false", "0", "no", "n"):
+        return False
+    raise argparse.ArgumentTypeError("boolean value expected: true/false")
 
 
 def find_json_for_image(img_path: Path) -> Path | None:
@@ -105,12 +118,15 @@ class NPYPathDataset(Dataset):
         roi_crop_method: str,
         transform=None,
         fallback_size: int = 224,
+        cache_bbox: bool = True,
+        bbox_cache_workers: int = 16,
     ):
         self.npy_dir = Path(npy_dir)
         self.transform = transform
         self.roi_mode = roi_mode
         self.roi_crop_method = roi_crop_method
         self.fallback_size = int(fallback_size)
+        self.raw_bboxes = None
 
         paths_file = self.npy_dir / f"{split}_paths.npy"
         labels_file = self.npy_dir / f"{split}_labels.npy"
@@ -121,6 +137,18 @@ class NPYPathDataset(Dataset):
         self.labels = np.load(labels_file, allow_pickle=False).astype(np.int64)
         if len(self.paths) != len(self.labels):
             raise ValueError(f"paths/labels length mismatch: {len(self.paths)} vs {len(self.labels)}")
+
+        if cache_bbox:
+            cache_path = self.npy_dir / f"{split}_bboxes_cache_v1.npz"
+            self.raw_bboxes = load_or_build_bbox_cache(
+                paths=[str(p.item() if isinstance(p, np.generic) else p) for p in self.paths],
+                cache_path=cache_path,
+                find_json_for_image=find_json_for_image,
+                workers=bbox_cache_workers,
+                split=split,
+            )
+            cached_count = sum(bbox is not None for bbox in self.raw_bboxes)
+            print(f"[{split.upper()}] Cached bbox: {cached_count}/{len(self.raw_bboxes)}")
 
     def __len__(self):
         return len(self.paths)
@@ -133,7 +161,10 @@ class NPYPathDataset(Dataset):
         try:
             with Image.open(path) as raw_img:
                 img = raw_img.convert("RGB")
-            roi_box = extract_roi_box(find_json_for_image(Path(path)), img.width, img.height)
+            if self.raw_bboxes is not None:
+                roi_box = clamp_bbox(self.raw_bboxes[idx], img.width, img.height)
+            else:
+                roi_box = extract_roi_box(find_json_for_image(Path(path)), img.width, img.height)
             img = apply_roi_mode(
                 img,
                 roi_box,
@@ -192,6 +223,8 @@ def parse_args():
     ap.add_argument("--imgsz", default=224, type=int)
     ap.add_argument("--batch", default=16, type=int)
     ap.add_argument("--workers", default=4, type=int)
+    ap.add_argument("--cache_bbox", default=True, type=str2bool)
+    ap.add_argument("--bbox_cache_workers", default=16, type=int)
     ap.add_argument("--device", default="cuda:0", type=str)
     ap.add_argument("--out_dir", default="/root/project/dataset/result/single_train_single_test/roi_resize/focal", type=str)
     ap.add_argument("--roi_mode", default="roi", choices=["full", "roi", "extended", "offset"])
@@ -262,6 +295,8 @@ def main():
         roi_crop_method=args.roi_crop_method,
         transform=tfm,
         fallback_size=args.imgsz,
+        cache_bbox=args.cache_bbox,
+        bbox_cache_workers=args.bbox_cache_workers,
     )
     loader = DataLoader(
         ds,
