@@ -24,7 +24,7 @@ except ImportError:
 
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
-DEFAULT_CROP_MODE = "roi_resize"
+DEFAULT_CROP_MODE = "aspect_letterbox"
 SCALE_NAMES = ("small", "medium", "large")
 OFFSET_NAMES = ("ul", "u", "ur", "l", "c", "r", "dl", "d", "dr")
 
@@ -42,11 +42,22 @@ def str2bool(value):
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Evaluate 27-view Decision Template classification.")
-    ap.add_argument("--ckpt_path", type=str, default="/root/project/dataset/train/modify/27view/roi_resize/best_val_macro_f1.pth")
-    ap.add_argument("--dt_path", type=str, default="/root/project/result/decision_template/modify/roi_resize/dt_27view.npy")
-    ap.add_argument("--npy_dir", type=str, default="/root/project/dataset/npy_path/consensus/modify_same_as_orig")
+    ap.add_argument("--ckpt_path", type=str, default="/root/project/dataset/result/multi_roi/aspect_letterbox/wce/best_val_macro_f1.pth")
+    ap.add_argument("--dt_path", type=str, default="/root/project/dataset/result/decision_template/aspect_letterbox/wce/dt_27view.npy")
+    ap.add_argument(
+        "--view_logits_npz",
+        type=str,
+        default=None,
+        help=(
+            "Optional cache path. Defaults to <DT directory>/<split>_view_logits.npz. "
+            "An existing total_test view_logits.npz can also be supplied."
+        ),
+    )
+    ap.add_argument("--reuse_view_logits", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--save_view_logits", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--npy_dir", type=str, default="/root/project/dataset/npy_path/consensus/sqrt/modify_same_as_orig")
     ap.add_argument("--split", type=str, default="test", choices=["val", "test"])
-    ap.add_argument("--out_dir", type=str, default="/root/project/dataset/result/multi_train_multi_test/decision_template/roi_resize")
+    ap.add_argument("--out_dir", type=str, default="/root/project/dataset/result/decision_template/aspect_letterbox/wce")
     ap.add_argument("--batch_size", type=int, default=32)
     ap.add_argument("--num_workers", type=int, default=8)
     ap.add_argument("--img_size", type=int, default=224)
@@ -69,7 +80,7 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--metric", type=str, default="n", choices=["s2", "n", "s1", "s3", "i1", "i2", "i3"])
     ap.add_argument("--pad_fill", type=int, default=0)
-    ap.add_argument("--min_side_threshold", type=int, default=0)
+    ap.add_argument("--min_side_threshold", type=int, default=20)
     ap.add_argument("--small_scale", type=float, default=0.8)
     ap.add_argument("--base_scale", type=float, default=1.0)
     ap.add_argument("--large_scale", type=float, default=1.2)
@@ -328,6 +339,146 @@ def compute_per_view_scores(dp: torch.Tensor, dt: torch.Tensor, metric: str) -> 
     raise ValueError(f"Unsupported metric: {metric}")
 
 
+def view_logits_cache_metadata(args: argparse.Namespace, num_classes: int) -> dict:
+    checkpoint = Path(args.ckpt_path)
+    checkpoint_stat = checkpoint.stat()
+    npy_dir = Path(args.npy_dir)
+    paths_stat = (npy_dir / f"{args.split}_paths.npy").stat()
+    labels_stat = (npy_dir / f"{args.split}_labels.npy").stat()
+    return {
+        "ckpt_path": str(checkpoint.resolve()),
+        "ckpt_size": checkpoint_stat.st_size,
+        "ckpt_mtime_ns": checkpoint_stat.st_mtime_ns,
+        "npy_dir": str(npy_dir.resolve()),
+        "paths_size": paths_stat.st_size,
+        "paths_mtime_ns": paths_stat.st_mtime_ns,
+        "labels_size": labels_stat.st_size,
+        "labels_mtime_ns": labels_stat.st_mtime_ns,
+        "split": args.split,
+        "model_name": args.model_name,
+        "num_classes": num_classes,
+        "img_size": args.img_size,
+        "min_side_threshold": args.min_side_threshold,
+        "small_scale": args.small_scale,
+        "base_scale": args.base_scale,
+        "large_scale": args.large_scale,
+        "shift_ratio": args.shift_ratio,
+        "pad_fill": args.pad_fill,
+        "crop_mode": args.crop_mode,
+    }
+
+
+def load_view_logits_cache(
+    cache_path: Path,
+    npy_dir: Path,
+    split: str,
+    num_classes: int,
+    expected_metadata: dict,
+):
+    if not cache_path.exists():
+        raise FileNotFoundError(f"view logits cache not found: {cache_path}")
+    with np.load(cache_path, allow_pickle=False) as cache:
+        paths = cache["paths"].astype(str)
+        labels = cache["labels"].astype(np.int64, copy=False)
+        view_logits = cache["view_logits"].astype(np.float32, copy=False)
+        saved_metadata = (
+            json.loads(str(cache["metadata"].item()))
+            if "metadata" in cache.files
+            else None
+        )
+
+    if len(paths) != len(labels):
+        raise ValueError(f"view logits paths/labels length mismatch: {len(paths)} vs {len(labels)}")
+    expected_shape = (len(labels), 27, num_classes)
+    if view_logits.shape != expected_shape:
+        raise ValueError(f"view_logits shape mismatch: expected {expected_shape}, got {view_logits.shape}")
+
+    if saved_metadata is not None:
+        if saved_metadata != expected_metadata:
+            raise ValueError("view logits cache metadata does not match the current evaluation settings")
+        return paths, labels, view_logits
+
+    expected_paths = np.load(npy_dir / f"{split}_paths.npy", allow_pickle=False).astype(str)
+    expected_labels = np.load(npy_dir / f"{split}_labels.npy", allow_pickle=False).astype(np.int64)
+    if not np.array_equal(paths, expected_paths):
+        raise ValueError("view_logits paths do not match the requested NPY split")
+    if not np.array_equal(labels, expected_labels):
+        raise ValueError("view_logits labels do not match the requested NPY split")
+    return paths, labels, view_logits
+
+
+def validate_total_test_config(cache_path: Path, args: argparse.Namespace):
+    config_path = cache_path.parent / "run_config.json"
+    if not config_path.exists():
+        print(f"[WARN] No run_config.json beside {cache_path}; paths, labels, and shape were validated only.")
+        return
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    expected = {
+        "split": args.split,
+        "view_mode": "multi",
+        "roi_crop_method": args.crop_mode,
+        "imgsz": args.img_size,
+        "shift_ratio": args.shift_ratio,
+        "pad_fill": args.pad_fill,
+        "model_name": args.model_name,
+        "num_views": 27,
+    }
+    mismatches = {
+        key: {"expected": value, "cached": config.get(key)}
+        for key, value in expected.items()
+        if config.get(key) != value
+    }
+    if mismatches:
+        raise ValueError(f"view_logits run_config mismatch: {mismatches}")
+    cached_scales = config.get("scale_factors")
+    expected_scales = [args.small_scale, args.base_scale, args.large_scale]
+    if cached_scales is not None and list(cached_scales) != expected_scales:
+        raise ValueError(
+            f"view_logits scale_factors mismatch: expected {expected_scales}, cached {cached_scales}"
+        )
+    cached_checkpoint = config.get("ckpt")
+    if cached_checkpoint and Path(cached_checkpoint).resolve() != Path(args.ckpt_path).resolve():
+        raise ValueError(
+            f"view_logits checkpoint mismatch: expected {args.ckpt_path}, cached {cached_checkpoint}"
+        )
+
+
+def scores_from_logits(
+    logits: torch.Tensor,
+    args: argparse.Namespace,
+    dt: torch.Tensor | None,
+    view_indices: list[int],
+    num_classes: int,
+    print_debug: bool,
+):
+    if logits.ndim != 3 or logits.shape[1:] != (27, num_classes):
+        raise ValueError(f"Expected logits [B, 27, {num_classes}], got {tuple(logits.shape)}")
+    if args.aggregation == "dt":
+        probs = torch.softmax(logits, dim=2).cpu().to(torch.float32)
+        selected_probs = probs[:, view_indices, :]
+        if print_debug:
+            print(f"[DEBUG] cached/raw logits shape: {tuple(logits.shape)}")
+            print(f"[DEBUG] DP/probs shape after subset: {tuple(selected_probs.shape)}")
+            print(f"[DEBUG] DT shape after subset: {tuple(dt.shape)}")
+        return compute_per_view_scores(selected_probs, dt, args.metric)
+    if args.aggregation == "logit_mean":
+        selected_logits = logits[:, view_indices, :].cpu().to(torch.float32)
+        if print_debug:
+            print(f"[DEBUG] logits shape after subset: {tuple(selected_logits.shape)}")
+        return selected_logits.permute(0, 2, 1).contiguous()
+    if args.aggregation == "prob_mean":
+        selected_probs = torch.softmax(logits[:, view_indices, :], dim=2).cpu().to(torch.float32)
+        if print_debug:
+            print(f"[DEBUG] probs shape after subset: {tuple(selected_probs.shape)}")
+        return selected_probs.permute(0, 2, 1).contiguous()
+
+    selected_logits = logits[:, view_indices, :].cpu().to(torch.float32)
+    per_view_preds = selected_logits.argmax(dim=2)
+    vote_counts = torch.zeros((logits.shape[0], num_classes), dtype=torch.float32)
+    vote_counts.scatter_add_(1, per_view_preds, torch.ones_like(per_view_preds, dtype=torch.float32))
+    return vote_counts.unsqueeze(2) / float(len(view_indices))
+
+
 def compute_metric_scores(dp: torch.Tensor, dt: torch.Tensor, metric: str, weights: torch.Tensor | None = None) -> torch.Tensor:
     per_view_scores = compute_per_view_scores(dp, dt, metric)
     if weights is None:
@@ -491,106 +642,143 @@ def main():
     else:
         print("[INFO] Aggregation: majority vote over selected per-view predictions")
 
-    rows = load_split_rows(npy_dir, args.split)
-    view_cfg = View27Config(
-        min_side_threshold=args.min_side_threshold,
-        small_scale=args.small_scale,
-        base_scale=args.base_scale,
-        large_scale=args.large_scale,
-        shift_ratio=args.shift_ratio,
-        pad_fill=args.pad_fill,
-        crop_mode=args.crop_mode,
-    )
-    rows, dropped_count = build_valid_rows(rows, view_cfg)
-
-    model = create_model(
-        args.model_name,
-        pretrained=False,
-        num_classes=num_classes,
-        drop_path_rate=args.drop_path,
-    )
-    ckpt = torch.load(args.ckpt_path, map_location="cpu")
-    if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        ckpt = ckpt["state_dict"]
-    model.load_state_dict(strip_module_prefix(ckpt), strict=True)
-    model.to(device)
-    model.eval()
-
-    data_config = resolve_data_config({}, model=model)
-    transform = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize(data_config["mean"], data_config["std"]),
-        ]
-    )
-    dataset = Views27Dataset(rows, transform, args.img_size, view_cfg)
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
-
     y_true = []
     sample_id_rows = []
     per_view_score_batches = []
     printed_debug_shapes = False
+    input_row_count = len(load_split_rows(npy_dir, args.split))
+    explicit_cache_path = args.view_logits_npz is not None
+    view_logits_cache_path = (
+        Path(args.view_logits_npz)
+        if explicit_cache_path
+        else Path(args.dt_path).parent / f"{args.split}_view_logits.npz"
+    )
+    cache_metadata = view_logits_cache_metadata(args, num_classes)
+    cached_logits = None
+    if args.reuse_view_logits and view_logits_cache_path.exists():
+        try:
+            if explicit_cache_path:
+                validate_total_test_config(view_logits_cache_path, args)
+            cached_logits = load_view_logits_cache(
+                view_logits_cache_path,
+                npy_dir,
+                args.split,
+                num_classes,
+                cache_metadata,
+            )
+        except (KeyError, OSError, ValueError, json.JSONDecodeError) as exc:
+            if explicit_cache_path:
+                raise
+            print(f"[CACHE] Ignoring invalid automatic cache: {exc}")
 
-    with torch.no_grad():
-        for views, labels, sample_ids in tqdm(loader, desc="Eval DT"):
-            bsz, n_views, c_in, h, w = views.shape
-            if args.debug_view_shapes and not printed_debug_shapes:
-                print(f"[DEBUG] raw views tensor shape: {tuple(views.shape)}")
-                print(f"[DEBUG] raw num_views_generated: {n_views}")
-                print(f"[DEBUG] used_view_indices: {view_indices}")
-                print(f"[DEBUG] num_views_used: {len(view_indices)}")
-            flat_views = views.view(bsz * n_views, c_in, h, w).to(device, non_blocking=True)
-            logits = model(flat_views).view(bsz, n_views, num_classes)
-            if args.aggregation == "dt":
-                probs = torch.softmax(logits, dim=2).cpu().to(torch.float32)
-                if args.debug_view_shapes and not printed_debug_shapes:
-                    print(f"[DEBUG] raw DP/probs shape before subset: {tuple(probs.shape)}")
-                probs = probs[:, view_indices, :]
-                if args.debug_view_shapes and not printed_debug_shapes:
-                    print(f"[DEBUG] DP/probs shape after subset: {tuple(probs.shape)}")
-                    print(f"[DEBUG] DT shape after subset: {tuple(dt.shape)}")
-                    printed_debug_shapes = True
-                per_view_scores = compute_per_view_scores(probs, dt, args.metric)
-            elif args.aggregation == "logit_mean":
-                selected_logits = logits[:, view_indices, :].cpu().to(torch.float32)
-                if args.debug_view_shapes and not printed_debug_shapes:
-                    print(f"[DEBUG] raw logits shape before subset: {tuple(logits.shape)}")
-                    print(f"[DEBUG] logits shape after subset: {tuple(selected_logits.shape)}")
-                    printed_debug_shapes = True
-                # [B, V, C] -> [B, C, V], matching the common aggregation path below.
-                per_view_scores = selected_logits.permute(0, 2, 1).contiguous()
-            elif args.aggregation == "prob_mean":
-                selected_probs = torch.softmax(logits[:, view_indices, :], dim=2).cpu().to(torch.float32)
-                if args.debug_view_shapes and not printed_debug_shapes:
-                    print(f"[DEBUG] raw logits shape before subset: {tuple(logits.shape)}")
-                    print(f"[DEBUG] probs shape after subset: {tuple(selected_probs.shape)}")
-                    printed_debug_shapes = True
-                # [B, V, C] -> [B, C, V], matching the common aggregation path below.
-                per_view_scores = selected_probs.permute(0, 2, 1).contiguous()
-            elif args.aggregation == "majority_vote":
-                selected_logits = logits[:, view_indices, :].cpu().to(torch.float32)
-                if args.debug_view_shapes and not printed_debug_shapes:
-                    print(f"[DEBUG] raw logits shape before subset: {tuple(logits.shape)}")
-                    print(f"[DEBUG] logits shape after subset: {tuple(selected_logits.shape)}")
-                    printed_debug_shapes = True
-                per_view_preds = selected_logits.argmax(dim=2)
-                vote_counts = torch.zeros((bsz, num_classes), dtype=torch.float32)
-                vote_counts.scatter_add_(
-                    1,
-                    per_view_preds,
-                    torch.ones_like(per_view_preds, dtype=torch.float32),
+    cache_used = cached_logits is not None
+    if cache_used:
+        paths, labels_np, view_logits = cached_logits
+        print(
+            f"[CACHE] Reusing {view_logits_cache_path}; "
+            "filtering, model loading, and forward pass are skipped."
+        )
+        for start in range(0, len(labels_np), args.batch_size):
+            logits = torch.from_numpy(view_logits[start:start + args.batch_size])
+            per_view_score_batches.append(
+                scores_from_logits(
+                    logits,
+                    args,
+                    dt,
+                    view_indices,
+                    num_classes,
+                    args.debug_view_shapes and not printed_debug_shapes,
                 )
-                per_view_scores = vote_counts.unsqueeze(2) / float(len(view_indices))
+            )
+            printed_debug_shapes = True
+        y_true = labels_np.tolist()
+        sample_id_rows = paths.tolist()
+        kept_row_count = len(labels_np)
+        dropped_count = input_row_count - kept_row_count
+        inference_source = "view_logits_npz"
+    else:
+        rows = load_split_rows(npy_dir, args.split)
+        view_cfg = View27Config(
+            min_side_threshold=args.min_side_threshold,
+            small_scale=args.small_scale,
+            base_scale=args.base_scale,
+            large_scale=args.large_scale,
+            shift_ratio=args.shift_ratio,
+            pad_fill=args.pad_fill,
+            crop_mode=args.crop_mode,
+        )
+        rows, dropped_count = build_valid_rows(rows, view_cfg)
+        kept_row_count = len(rows)
+        inference_source = "model_forward"
 
-            y_true.extend(labels.tolist())
-            sample_id_rows.extend(sample_ids)
-            per_view_score_batches.append(per_view_scores)
+        model = create_model(
+            args.model_name,
+            pretrained=False,
+            num_classes=num_classes,
+            drop_path_rate=args.drop_path,
+        )
+        ckpt = torch.load(args.ckpt_path, map_location="cpu")
+        if isinstance(ckpt, dict) and "state_dict" in ckpt:
+            ckpt = ckpt["state_dict"]
+        model.load_state_dict(strip_module_prefix(ckpt), strict=True)
+        model.to(device)
+        model.eval()
+
+        data_config = resolve_data_config({}, model=model)
+        transform = transforms.Compose(
+            [
+                transforms.ToTensor(),
+                transforms.Normalize(data_config["mean"], data_config["std"]),
+            ]
+        )
+        dataset = Views27Dataset(rows, transform, args.img_size, view_cfg)
+        loader_kwargs = {
+            "batch_size": args.batch_size,
+            "shuffle": False,
+            "num_workers": args.num_workers,
+            "pin_memory": torch.cuda.is_available(),
+        }
+        if args.num_workers > 0:
+            loader_kwargs.update(persistent_workers=True, prefetch_factor=2)
+        loader = DataLoader(dataset, **loader_kwargs)
+
+        view_logit_batches = []
+        with torch.inference_mode():
+            for views, labels, sample_ids in tqdm(loader, desc="Eval DT"):
+                bsz, n_views, c_in, h, w = views.shape
+                if args.debug_view_shapes and not printed_debug_shapes:
+                    print(f"[DEBUG] raw views tensor shape: {tuple(views.shape)}")
+                    print(f"[DEBUG] raw num_views_generated: {n_views}")
+                    print(f"[DEBUG] used_view_indices: {view_indices}")
+                    print(f"[DEBUG] num_views_used: {len(view_indices)}")
+                flat_views = views.view(bsz * n_views, c_in, h, w).to(device, non_blocking=True)
+                logits = model(flat_views).view(bsz, n_views, num_classes).cpu().to(torch.float32)
+                if args.save_view_logits:
+                    view_logit_batches.append(logits.numpy())
+                per_view_score_batches.append(
+                    scores_from_logits(
+                        logits,
+                        args,
+                        dt,
+                        view_indices,
+                        num_classes,
+                        args.debug_view_shapes and not printed_debug_shapes,
+                    )
+                )
+                printed_debug_shapes = True
+                y_true.extend(labels.tolist())
+                sample_id_rows.extend(sample_ids)
+
+        if args.save_view_logits:
+            view_logits_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                view_logits_cache_path,
+                paths=np.asarray(sample_id_rows, dtype=str),
+                labels=np.asarray(y_true, dtype=np.int64),
+                view_logits=np.concatenate(view_logit_batches, axis=0),
+                metadata=np.asarray(json.dumps(cache_metadata, sort_keys=True)),
+            )
+            print(f"[CACHE] Saved raw 27-view logits: {view_logits_cache_path}")
 
     all_per_view_scores = torch.cat(per_view_score_batches, dim=0)
     labels_tensor = torch.tensor(y_true, dtype=torch.long)
@@ -660,6 +848,9 @@ def main():
         "ckpt_path": args.ckpt_path,
         "aggregation": args.aggregation,
         "dt_path": args.dt_path if args.aggregation == "dt" else None,
+        "view_logits_npz": str(view_logits_cache_path),
+        "view_logits_cache_used": cache_used,
+        "inference_source": inference_source,
         "npy_dir": str(npy_dir),
         "split": args.split,
         "device": str(device),
@@ -678,8 +869,8 @@ def main():
         "weight_out": args.weight_out,
         "weights": [float(x) for x in weights.tolist()] if weights is not None else None,
         "weight_search_best_accuracy": weight_search_best_accuracy,
-        "input_row_count": len(load_split_rows(npy_dir, args.split)),
-        "kept_row_count": len(rows),
+        "input_row_count": input_row_count,
+        "kept_row_count": kept_row_count,
         "dropped_row_count": dropped_count,
         "accuracy": acc,
         "macro_precision": float(precision),

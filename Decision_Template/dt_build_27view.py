@@ -21,25 +21,25 @@ except ImportError:
 
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
-DEFAULT_CROP_MODE = "roi_resize"
+DEFAULT_CROP_MODE = "aspect_letterbox"
 
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Build 27-view Decision Templates from a single classification model.")
-    ap.add_argument("--ckpt_path", type=str, default="/root/project/dataset/train/modify/27view/roi_resize/best_val_macro_f1.pth")
-    ap.add_argument("--npy_dir", type=str, default="/root/project/dataset/npy_path/consensus/modify_same_as_orig")
+    ap.add_argument("--ckpt_path", type=str, default="/root/project/dataset/result/aspect_letterbox/wce_seed20/best_val_macro_f1.pth")
+    ap.add_argument("--npy_dir", type=str, default="/root/project/dataset/npy_path/consensus/sqrt/modify_same_as_orig")
     ap.add_argument("--split", type=str, default="train", choices=["train", "val"])
-    ap.add_argument("--save_dt_path", type=str, default="/root/project/result/decision_template/modify/roi_resize/dt_27view.npy")
+    ap.add_argument("--save_dt_path", type=str, default="/root/project/dataset/result/decision_template/aspect_letterbox/wce_seed20/dt_27view.npy")
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--img_size", type=int, default=224)
     ap.add_argument("--device", type=str, default="cuda:0")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=20)
     ap.add_argument("--model_name", type=str, default="convnextv2_tiny.fcmae_ft_in22k_in1k")
     ap.add_argument("--drop_path", type=float, default=0.2)
     ap.add_argument("--num_classes", type=int, default=7)
     ap.add_argument("--pad_fill", type=int, default=0)
-    ap.add_argument("--min_side_threshold", type=int, default=0)
+    ap.add_argument("--min_side_threshold", type=int, default=20)
     ap.add_argument("--small_scale", type=float, default=0.8)
     ap.add_argument("--base_scale", type=float, default=1.0)
     ap.add_argument("--large_scale", type=float, default=1.2)
@@ -50,7 +50,10 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_CROP_MODE,
         choices=["square_context", "aspect_letterbox", "roi_resize"],
     )
-    ap.add_argument("--out_report_path", type=str, default="/root/project/result/decision_template/modify/roi_resize/dt_27view_report.json")
+    ap.add_argument("--cache_path", type=str, default=None, help="Defaults to <DT directory>/<split>_view_probs.npz")
+    ap.add_argument("--reuse_cache", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--save_cache", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--out_report_path", type=str, default=None)
     return ap.parse_args()
 
 
@@ -178,13 +181,12 @@ def build_valid_rows(rows, view_cfg: View27Config):
     for row in tqdm(rows, desc="Filter valid 27-view rows"):
         try:
             with Image.open(row["image_path"]) as img:
-                img = img.convert("RGB")
                 bbox = extract_roi_box(row["json_path"], img.width, img.height)
                 if bbox is None:
                     dropped += 1
                     continue
-                views = generate_27_views(img, bbox, view_cfg)
-                if len(views) != 27:
+                x1, y1, x2, y2 = bbox
+                if min(x2 - x1, y2 - y1) < view_cfg.min_side_threshold:
                     dropped += 1
                     continue
         except Exception:
@@ -192,6 +194,70 @@ def build_valid_rows(rows, view_cfg: View27Config):
             continue
         kept.append(row)
     return kept, dropped
+
+
+def cache_metadata(args, num_classes: int) -> dict:
+    checkpoint = Path(args.ckpt_path)
+    checkpoint_stat = checkpoint.stat()
+    npy_dir = Path(args.npy_dir)
+    paths_stat = (npy_dir / f"{args.split}_paths.npy").stat()
+    labels_stat = (npy_dir / f"{args.split}_labels.npy").stat()
+    return {
+        "ckpt_path": str(checkpoint.resolve()),
+        "ckpt_size": checkpoint_stat.st_size,
+        "ckpt_mtime_ns": checkpoint_stat.st_mtime_ns,
+        "npy_dir": str(Path(args.npy_dir).resolve()),
+        "paths_size": paths_stat.st_size,
+        "paths_mtime_ns": paths_stat.st_mtime_ns,
+        "labels_size": labels_stat.st_size,
+        "labels_mtime_ns": labels_stat.st_mtime_ns,
+        "split": args.split,
+        "model_name": args.model_name,
+        "num_classes": num_classes,
+        "img_size": args.img_size,
+        "min_side_threshold": args.min_side_threshold,
+        "small_scale": args.small_scale,
+        "base_scale": args.base_scale,
+        "large_scale": args.large_scale,
+        "shift_ratio": args.shift_ratio,
+        "pad_fill": args.pad_fill,
+        "crop_mode": args.crop_mode,
+    }
+
+
+def load_probability_cache(cache_path: Path, metadata: dict, num_classes: int):
+    if not cache_path.exists():
+        return None
+    try:
+        with np.load(cache_path, allow_pickle=False) as cache:
+            paths = cache["paths"].astype(str)
+            labels = cache["labels"].astype(np.int64, copy=False)
+            view_probs = cache["view_probs"].astype(np.float32, copy=False)
+            saved_metadata = json.loads(str(cache["metadata"].item()))
+    except (KeyError, OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[CACHE] Ignoring unreadable probability cache: {exc}")
+        return None
+
+    if saved_metadata != metadata:
+        print("[CACHE] Metadata changed; recomputing train probabilities.")
+        return None
+    expected_shape = (len(labels), 27, num_classes)
+    if view_probs.shape != expected_shape or len(paths) != len(labels):
+        print(f"[CACHE] Invalid cache arrays: paths={len(paths)}, labels={len(labels)}, probs={view_probs.shape}")
+        return None
+    return labels, view_probs
+
+
+def aggregate_templates(labels: np.ndarray, view_probs: np.ndarray, num_classes: int):
+    labels_tensor = torch.from_numpy(labels.astype(np.int64, copy=False))
+    probabilities = torch.from_numpy(view_probs).to(torch.float64)
+    class_sums = torch.zeros((num_classes, 27, num_classes), dtype=torch.float64)
+    class_sums.index_add_(0, labels_tensor, probabilities)
+    class_counts = torch.bincount(labels_tensor, minlength=num_classes)
+    dt = torch.zeros_like(class_sums)
+    nonempty = class_counts > 0
+    dt[nonempty] = class_sums[nonempty] / class_counts[nonempty].view(-1, 1, 1)
+    return dt, class_counts
 
 
 def main():
@@ -205,11 +271,15 @@ def main():
     save_dt_path = Path(args.save_dt_path)
     save_dt_path.parent.mkdir(parents=True, exist_ok=True)
     out_report_path = Path(args.out_report_path) if args.out_report_path else save_dt_path.with_suffix(".report.json")
+    cache_path = Path(args.cache_path) if args.cache_path else save_dt_path.with_name(f"{args.split}_view_probs.npz")
+    output_paths = [save_dt_path.resolve(), out_report_path.resolve(), cache_path.resolve()]
+    if len(set(output_paths)) != len(output_paths):
+        raise ValueError("save_dt_path, out_report_path, and cache_path must be different files")
 
     classes = load_classes(npy_dir, args.num_classes)
     num_classes = len(classes)
 
-    rows = load_split_rows(npy_dir, args.split)
+    all_rows = load_split_rows(npy_dir, args.split)
     view_cfg = View27Config(
         min_side_threshold=args.min_side_threshold,
         small_scale=args.small_scale,
@@ -219,56 +289,74 @@ def main():
         pad_fill=args.pad_fill,
         crop_mode=args.crop_mode,
     )
-    rows, dropped_count = build_valid_rows(rows, view_cfg)
+    metadata = cache_metadata(args, num_classes)
+    cached = load_probability_cache(cache_path, metadata, num_classes) if args.reuse_cache else None
+    cache_used = cached is not None
 
-    model = create_model(
-        args.model_name,
-        pretrained=False,
-        num_classes=num_classes,
-        drop_path_rate=args.drop_path,
-    )
-    ckpt = torch.load(args.ckpt_path, map_location="cpu")
-    if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        ckpt = ckpt["state_dict"]
-    model.load_state_dict(strip_module_prefix(ckpt), strict=True)
-    model.to(device)
-    model.eval()
+    if cache_used:
+        labels_np, view_probs = cached
+        kept_row_count = len(labels_np)
+        dropped_count = len(all_rows) - kept_row_count
+        print(f"[CACHE] Reusing {cache_path}; no model forward is needed.")
+    else:
+        rows, dropped_count = build_valid_rows(all_rows, view_cfg)
+        kept_row_count = len(rows)
+        model = create_model(
+            args.model_name,
+            pretrained=False,
+            num_classes=num_classes,
+            drop_path_rate=args.drop_path,
+        )
+        ckpt = torch.load(args.ckpt_path, map_location="cpu")
+        if isinstance(ckpt, dict) and "state_dict" in ckpt:
+            ckpt = ckpt["state_dict"]
+        model.load_state_dict(strip_module_prefix(ckpt), strict=True)
+        model.to(device)
+        model.eval()
 
-    data_config = resolve_data_config({}, model=model)
-    transform = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize(data_config["mean"], data_config["std"]),
-        ]
-    )
-    dataset = Views27Dataset(rows, transform, args.img_size, view_cfg)
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
+        data_config = resolve_data_config({}, model=model)
+        transform = transforms.Compose(
+            [
+                transforms.ToTensor(),
+                transforms.Normalize(data_config["mean"], data_config["std"]),
+            ]
+        )
+        dataset = Views27Dataset(rows, transform, args.img_size, view_cfg)
+        loader_kwargs = {
+            "batch_size": args.batch_size,
+            "shuffle": False,
+            "num_workers": args.num_workers,
+            "pin_memory": torch.cuda.is_available(),
+        }
+        if args.num_workers > 0:
+            loader_kwargs.update(persistent_workers=True, prefetch_factor=2)
+        loader = DataLoader(dataset, **loader_kwargs)
 
-    class_sums = torch.zeros((num_classes, 27, num_classes), dtype=torch.float64)
-    class_counts = torch.zeros((num_classes,), dtype=torch.long)
+        probability_parts = []
+        label_parts = []
+        with torch.inference_mode():
+            for views, labels, _sample_ids in tqdm(loader, desc="Build DT"):
+                bsz, n_views, c_in, h, w = views.shape
+                flat_views = views.view(bsz * n_views, c_in, h, w).to(device, non_blocking=True)
+                logits = model(flat_views)
+                probs = torch.softmax(logits, dim=1).view(bsz, n_views, num_classes)
+                probability_parts.append(probs.cpu().to(torch.float32).numpy())
+                label_parts.append(labels.cpu().to(torch.int64).numpy())
 
-    with torch.no_grad():
-        for views, labels, _sample_ids in tqdm(loader, desc="Build DT"):
-            bsz, n_views, c_in, h, w = views.shape
-            flat_views = views.view(bsz * n_views, c_in, h, w).to(device, non_blocking=True)
-            logits = model(flat_views)
-            probs = torch.softmax(logits, dim=1).view(bsz, n_views, num_classes).cpu().to(torch.float64)
-            labels = labels.to(torch.long)
-            for i in range(bsz):
-                cls_idx = int(labels[i].item())
-                class_sums[cls_idx] += probs[i]
-                class_counts[cls_idx] += 1
+        view_probs = np.concatenate(probability_parts, axis=0)
+        labels_np = np.concatenate(label_parts, axis=0)
+        if args.save_cache:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                cache_path,
+                paths=np.asarray([row["sample_id"] for row in rows], dtype=str),
+                labels=labels_np,
+                view_probs=view_probs,
+                metadata=np.asarray(json.dumps(metadata, sort_keys=True)),
+            )
+            print(f"[CACHE] Saved train probabilities to {cache_path}")
 
-    dt = torch.zeros_like(class_sums)
-    for cls_idx in range(num_classes):
-        if class_counts[cls_idx] > 0:
-            dt[cls_idx] = class_sums[cls_idx] / class_counts[cls_idx].item()
+    dt, class_counts = aggregate_templates(labels_np, view_probs, num_classes)
 
     print(f"[INFO] DT shape: {tuple(dt.shape)}")
     np.save(save_dt_path, dt.numpy())
@@ -277,13 +365,15 @@ def main():
         "npy_dir": str(npy_dir),
         "split": args.split,
         "save_dt_path": str(save_dt_path),
+        "cache_path": str(cache_path),
+        "cache_used": cache_used,
         "device": str(device),
         "num_classes": num_classes,
         "classes": classes,
         "view_count": 27,
         "dt_shape": list(dt.shape),
-        "input_row_count": len(load_split_rows(npy_dir, args.split)),
-        "kept_row_count": len(rows),
+        "input_row_count": len(all_rows),
+        "kept_row_count": kept_row_count,
         "dropped_row_count": dropped_count,
         "class_counts": {classes[i]: int(class_counts[i].item()) for i in range(num_classes)},
         "view_config": {

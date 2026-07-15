@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import argparse
 import csv
 import json
 import os
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -19,25 +19,33 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from tqdm import tqdm
 
-try:
-    from . import ConvNeXt2 as baseline
-    from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from .roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS, apply_roi_crop
-except ImportError:
-    import ConvNeXt2 as baseline
-    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS, apply_roi_crop
+for project_root in Path(__file__).resolve().parents:
+    if (project_root / "ConvNeXt" / "training" / "ConvNeXt2.py").is_file():
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
+        break
+else:
+    raise ImportError("Could not locate ConvNeXt/training/ConvNeXt2.py")
+
+from ConvNeXt.training import ConvNeXt2 as baseline
+from ConvNeXt.training.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+from ConvNeXt.training.roi_crops import (
+    DEFAULT_LETTERBOX_FILL,
+    ROI_CROP_METHODS,
+    apply_roi_crop,
+)
+
 
 # Keep these training settings identical to ConvNeXt2.py for a controlled comparison.
 IMG_SIZE = baseline.IMG_SIZE
-NPY_DIR = "/root/project/dataset/npy_path/consensus/modify_same_as_orig"
-SAVE_DIR = "/root/project/dataset/train/modify/27view/roi_resize"
+NPY_DIR = "/root/project/dataset/npy_path/consensus/sqrt/modify_same_as_orig"
+SAVE_DIR = "/root/project/dataset/result/decision_template/scale_expert"
 LOG_PATH = os.path.join(SAVE_DIR, "train_log.csv")
 
 NUM_CLASSES = baseline.NUM_CLASSES
 BATCH_SIZE = 128
 NUM_EPOCHS = baseline.NUM_EPOCHS
-RANDOM_SEED = baseline.RANDOM_SEED
+RANDOM_SEED = 0
 PATIENCE = baseline.PATIENCE
 FREEZE_EPOCH = baseline.FREEZE_EPOCH
 NUM_WORKERS = 32
@@ -53,15 +61,16 @@ PRETRAINED = baseline.PRETRAINED
 MODEL_NAME = baseline.MODEL_NAME
 DROP_PATH_RATE = baseline.DROP_PATH_RATE
 
-LOSS_NAME = baseline.LOSS_NAME
+LOSS_NAME = "wce"
 ALPHA_MODE = baseline.ALPHA_MODE
 ALPHA_NORMALIZE = baseline.ALPHA_NORMALIZE
 
 # The baseline run must use the same method. Only the train ROI view changes.
-ROI_CROP_METHOD = "roi_resize"  # "roi_resize", "aspect_letterbox", "square_context"
+ROI_CROP_METHOD = "aspect_letterbox"  # "roi_resize", "aspect_letterbox", "square_context"
 PAD_FILL = 0
 
-# Full 27-view augmentation: 3 scales x 9 offset directions.
+# The scale expert sees only centered small/large views. View 13 is reserved
+# for the existing original-view expert.
 SCALE_NAMES = ("small", "medium", "large")
 SCALE_FACTORS = (0.8, 1.0, 1.2)
 OFFSET_NAMES = ("ul", "u", "ur", "l", "c", "r", "dl", "d", "dr")
@@ -79,6 +88,9 @@ OFFSET_DIRECTIONS = (
 SHIFT_RATIO = 0.15
 CACHE_BBOX_IN_MEMORY = True
 BBOX_CACHE_WORKERS = 32
+EXPERT_NAME = "scale"
+TRAIN_VIEW_INDICES = (4, 22)
+EVAL_VIEW_INDICES = TRAIN_VIEW_INDICES
 
 
 def crop_with_padding(
@@ -136,13 +148,22 @@ def generate_random_27view(
     image: Image.Image,
     bbox: tuple[int, int, int, int],
 ) -> tuple[Image.Image, int, float, float]:
+    view_idx = random.choice(TRAIN_VIEW_INDICES)
+    return generate_view(image, bbox, view_idx, randomize_shift=True)
+
+
+def generate_view(
+    image: Image.Image,
+    bbox: tuple[int, int, int, int],
+    view_idx: int,
+    randomize_shift: bool,
+) -> tuple[Image.Image, int, float, float]:
     x1, y1, x2, y2 = bbox
     bbox_w = float(x2 - x1)
     bbox_h = float(y2 - y1)
     center_x = (x1 + x2) / 2.0
     center_y = (y1 + y2) / 2.0
 
-    view_idx = random.randrange(27)
     scale_idx = view_idx // 9
     offset_idx = view_idx % 9
     scale_factor = SCALE_FACTORS[scale_idx]
@@ -156,11 +177,17 @@ def generate_random_27view(
         crop_h = max(1, int(round(scale_factor * bbox_h)))
 
     direction_x, direction_y = OFFSET_DIRECTIONS[offset_idx]
+    shift_magnitude_x = (
+        random.uniform(0.0, SHIFT_RATIO) if randomize_shift else SHIFT_RATIO
+    )
+    shift_magnitude_y = (
+        random.uniform(0.0, SHIFT_RATIO) if randomize_shift else SHIFT_RATIO
+    )
     shift_x_ratio = (
-        direction_x * random.uniform(0.0, SHIFT_RATIO) if direction_x else 0.0
+        direction_x * shift_magnitude_x if direction_x else 0.0
     )
     shift_y_ratio = (
-        direction_y * random.uniform(0.0, SHIFT_RATIO) if direction_y else 0.0
+        direction_y * shift_magnitude_y if direction_y else 0.0
     )
     crop = crop_with_padding(
         image=image,
@@ -251,6 +278,14 @@ class Controlled27ViewDataset(Dataset):
                     image,
                     bbox,
                 )
+            elif bbox is not None:
+                view_idx = EVAL_VIEW_INDICES[idx % len(EVAL_VIEW_INDICES)]
+                image, view_idx, shift_x_ratio, shift_y_ratio = generate_view(
+                    image,
+                    bbox,
+                    view_idx,
+                    randomize_shift=False,
+                )
             else:
                 image = generate_fixed_medium_center(image, bbox)
         except Exception as exc:
@@ -288,7 +323,7 @@ def build_transforms(model):
 def save_config() -> None:
     config = {
         "comparison_baseline": "ConvNeXt/ConvNeXt2.py",
-        "controlled_difference": "random 27-view ROI crop on train split only",
+        "controlled_difference": "scale-only expert views",
         "npy_dir": NPY_DIR,
         "save_dir": SAVE_DIR,
         "img_size": IMG_SIZE,
@@ -308,13 +343,16 @@ def save_config() -> None:
         "train_scales": dict(zip(SCALE_NAMES, SCALE_FACTORS)),
         "train_offsets": list(OFFSET_NAMES),
         "train_shift_ratio": SHIFT_RATIO,
+        "expert_name": EXPERT_NAME,
+        "train_view_indices": list(TRAIN_VIEW_INDICES),
+        "eval_view_indices": list(EVAL_VIEW_INDICES),
         "cache_bbox_in_memory": CACHE_BBOX_IN_MEMORY,
         "bbox_cache_workers": BBOX_CACHE_WORKERS,
         "dataloader_workers": NUM_WORKERS,
         "prefetch_factor": PREFETCH_FACTOR,
-        "train_view_sampling": "one random view per sample per __getitem__ call",
-        "validation_view": "medium-center (view 13)",
-        "test_view": "medium-center (view 13)",
+        "train_view_sampling": "random centered scale view",
+        "validation_view": "deterministic cycle over scale expert views",
+        "test_view": "deterministic cycle over scale expert views (diagnostic only)",
     }
     Path(SAVE_DIR, "config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2),
@@ -322,33 +360,7 @@ def save_config() -> None:
     )
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Train one fixed 27-view ConvNeXt configuration.")
-    parser.add_argument("--npy_dir", default=NPY_DIR)
-    parser.add_argument("--save_dir", default=SAVE_DIR)
-    parser.add_argument("--crop_method", default=ROI_CROP_METHOD, choices=ROI_CROP_METHODS)
-    parser.add_argument("--loss", default=LOSS_NAME, choices=("ce", "wce", "focal"))
-    parser.add_argument("--seed", default=RANDOM_SEED, type=int)
-    parser.add_argument(
-        "--evaluate_test",
-        action="store_true",
-        help="Evaluate the sampled test split after training. Keep disabled while selecting models.",
-    )
-    return parser.parse_args()
-
-
-def main(args=None):
-    if args is None:
-        args = parse_args()
-
-    global NPY_DIR, SAVE_DIR, LOG_PATH, ROI_CROP_METHOD, LOSS_NAME, RANDOM_SEED
-    NPY_DIR = args.npy_dir
-    SAVE_DIR = args.save_dir
-    LOG_PATH = os.path.join(SAVE_DIR, "train_log.csv")
-    ROI_CROP_METHOD = args.crop_method
-    LOSS_NAME = args.loss
-    RANDOM_SEED = args.seed
-
+def main():
     if ROI_CROP_METHOD not in ROI_CROP_METHODS:
         raise ValueError(f"Unsupported ROI_CROP_METHOD: {ROI_CROP_METHOD}")
     if LOSS_NAME not in {"ce", "wce", "focal"}:
@@ -362,8 +374,9 @@ def main(args=None):
     print(f"AMP Config: device={amp_device}, dtype={amp_dtype}")
     print(f"[Info] Reading Data from: {NPY_DIR}")
     print(f"[Info] ROI_CROP_METHOD={ROI_CROP_METHOD}, LOSS_NAME={LOSS_NAME}")
-    print("[Info] Train augmentation: random 1/27 view per sample")
-    print("[Info] Val/Test view: fixed medium-center (view 13)")
+    print(f"[Info] EXPERT_NAME={EXPERT_NAME}")
+    print(f"[Info] Train views={list(TRAIN_VIEW_INDICES)} (random)")
+    print(f"[Info] Val/Test views={list(EVAL_VIEW_INDICES)} (deterministic cycle)")
 
     num_classes = baseline.load_num_classes(NPY_DIR, NUM_CLASSES)
     model = create_model(
@@ -545,10 +558,6 @@ def main(args=None):
             if patience_counter >= PATIENCE:
                 print(f"Early Stopping triggered at Epoch {epoch + 1}")
                 break
-
-    if not args.evaluate_test:
-        print("[Test] Skipped. Use total_test.py only after model selection is complete.")
-        return
 
     best_test_path = os.path.join(SAVE_DIR, "best_val_macro_f1.pth")
     print(f"\n[Test] Loading best Macro F1 model from {best_test_path}")

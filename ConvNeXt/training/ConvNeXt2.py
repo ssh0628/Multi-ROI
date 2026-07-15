@@ -50,9 +50,9 @@ PRETRAINED = True
 MODEL_NAME = "convnextv2_tiny.fcmae_ft_in22k_in1k"
 DROP_PATH_RATE = 0.2
 
-LOSS_NAME = "focal"  # "ce", "wce", "focal"
+LOSS_NAME = "ce"  # "ce", "wce", "focal"
 ROI_MODE = "roi"  # "full", "roi", "extended", "offset"
-ROI_CROP_METHOD = "roi_resize"  # "roi_resize", "aspect_letterbox", "square_context"
+ROI_CROP_METHOD = "roi_resizse"  # "roi_resize", "aspect_letterbox", "square_context"
 
 DROP_MIN_SIDE = 20
 EXT_RATIO = 1.5
@@ -100,9 +100,6 @@ def find_json_for_image(img_path: Path) -> Path | None:
     c3 = img_path.with_name(img_path.name + ".json")
     if c3.exists():
         return c3
-    c4 = img_path.with_name(img_path.name + ".JSON")
-    if c4.exists():
-        return c4
     return None
 
 

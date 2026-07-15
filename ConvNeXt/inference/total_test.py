@@ -38,9 +38,9 @@ try:
         strip_module_prefix,
     )
 except ImportError:
-    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS
-    from ConvNeXt_inference import (
+    from ConvNeXt.inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ConvNeXt.inference.roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS
+    from ConvNeXt.inference.ConvNeXt_inference import (
         extract_roi_box,
         find_json_for_image,
         normalize_rows,
@@ -264,6 +264,34 @@ def output_dir_for_method(checkpoint_dir, method):
     return checkpoint_dir if subdirectory is None else checkpoint_dir / subdirectory
 
 
+def load_cached_view_logits(out_dir, npy_dir, split, num_classes, expected_views):
+    """Reuse a previous forward pass only when it matches the current test split."""
+    cache_path = out_dir / "view_logits.npz"
+    if not cache_path.exists():
+        return None
+
+    try:
+        with np.load(cache_path, allow_pickle=False) as cache:
+            paths = cache["paths"]
+            labels = cache["labels"].astype(np.int64, copy=False)
+            view_logits = cache["view_logits"].astype(np.float32, copy=False)
+        expected_paths = np.load(Path(npy_dir) / f"{split}_paths.npy", allow_pickle=False)
+        expected_labels = np.load(Path(npy_dir) / f"{split}_labels.npy", allow_pickle=False).astype(np.int64)
+    except (KeyError, OSError, ValueError) as exc:
+        print(f"[CACHE] Ignoring unreadable view logits: {exc}")
+        return None
+
+    valid_shape = view_logits.shape == (len(expected_labels), expected_views, num_classes)
+    valid_data = (
+        np.array_equal(labels, expected_labels)
+        and np.array_equal(paths.astype(str), expected_paths.astype(str))
+    )
+    if not valid_shape or not valid_data:
+        print("[CACHE] Existing view logits do not match this split; recomputing.")
+        return None
+    return paths, labels, view_logits
+
+
 def run_one(args):
     ckpt, npy_dir, out_dir = Path(args.ckpt), Path(args.npy_dir), Path(args.out_dir)
     if not ckpt.exists():
@@ -276,40 +304,54 @@ def run_one(args):
     if not classes:
         raise ValueError("classes.json has no classes")
     num_classes = len(classes)
-    device = torch.device(args.device if args.device.startswith("cuda") and torch.cuda.is_available() else "cpu")
-
-    model = create_model(args.model_name, pretrained=False, num_classes=num_classes, drop_path_rate=args.drop_path).to(device)
-    state = strip_module_prefix(torch.load(ckpt, map_location="cpu"))
-    model.load_state_dict(state, strict=True)
-    model.eval()
-    data_config = resolve_data_config({}, model=model)
-    transform = transforms.Compose([
-        transforms.Resize((args.imgsz, args.imgsz)), transforms.ToTensor(),
-        transforms.Normalize(data_config["mean"], data_config["std"]),
-    ])
-
-    dataset = Fixed27ViewDataset(
-        npy_dir, args.split, args.roi_crop_method, transform, args.imgsz, args.shift_ratio,
-        args.cache_bbox, args.bbox_cache_workers, args.pad_fill, args.view_mode,
+    expected_views = 1 if args.view_mode == "single" else 27
+    cached = (
+        load_cached_view_logits(out_dir, npy_dir, args.split, num_classes, expected_views)
+        if args.reuse_cached_logits
+        else None
     )
-    loader = DataLoader(
-        dataset, batch_size=args.batch, shuffle=False, num_workers=args.workers,
-        pin_memory=device.type == "cuda", persistent_workers=args.workers > 0,
-    )
+    if cached is not None:
+        paths, y_true, view_logits = cached
+        print(f"[CACHE] Reusing {out_dir / 'view_logits.npz'}; no model forward is needed.")
+    else:
+        device = torch.device(args.device if args.device.startswith("cuda") and torch.cuda.is_available() else "cpu")
+        model = create_model(
+            args.model_name,
+            pretrained=False,
+            num_classes=num_classes,
+            drop_path_rate=args.drop_path,
+        ).to(device)
+        state = strip_module_prefix(torch.load(ckpt, map_location="cpu"))
+        model.load_state_dict(state, strict=True)
+        model.eval()
+        data_config = resolve_data_config({}, model=model)
+        transform = transforms.Compose([
+            transforms.Resize((args.imgsz, args.imgsz)), transforms.ToTensor(),
+            transforms.Normalize(data_config["mean"], data_config["std"]),
+        ])
 
-    print(f"[INFO] device={device}, samples={len(dataset)}, batch={args.batch}, forward_batch={args.forward_batch}")
-    logits_parts = []
-    with torch.inference_mode():
-        for batch_index, (views, _, _) in enumerate(loader, start=1):
-            logits_parts.append(forward_views(model, views, device, args.forward_batch))
-            if batch_index % 25 == 0 or batch_index == len(loader):
-                print(f"[INFO] processed {min(batch_index * args.batch, len(dataset))}/{len(dataset)} samples")
+        dataset = Fixed27ViewDataset(
+            npy_dir, args.split, args.roi_crop_method, transform, args.imgsz, args.shift_ratio,
+            args.cache_bbox, args.bbox_cache_workers, args.pad_fill, args.view_mode,
+        )
+        loader = DataLoader(
+            dataset, batch_size=args.batch, shuffle=False, num_workers=args.workers,
+            pin_memory=device.type == "cuda", persistent_workers=args.workers > 0,
+        )
 
-    view_logits = np.concatenate(logits_parts, axis=0).astype(np.float32, copy=False)
-    y_true = dataset.labels
-    paths = np.asarray([str(path) for path in dataset.paths])
-    if args.save_view_logits:
-        np.savez_compressed(out_dir / "view_logits.npz", paths=paths, labels=y_true, view_logits=view_logits)
+        print(f"[INFO] device={device}, samples={len(dataset)}, batch={args.batch}, forward_batch={args.forward_batch}")
+        logits_parts = []
+        with torch.inference_mode():
+            for batch_index, (views, _, _) in enumerate(loader, start=1):
+                logits_parts.append(forward_views(model, views, device, args.forward_batch))
+                if batch_index % 25 == 0 or batch_index == len(loader):
+                    print(f"[INFO] processed {min(batch_index * args.batch, len(dataset))}/{len(dataset)} samples")
+
+        view_logits = np.concatenate(logits_parts, axis=0).astype(np.float32, copy=False)
+        y_true = dataset.labels
+        paths = np.asarray([str(path) for path in dataset.paths])
+        if args.save_view_logits:
+            np.savez_compressed(out_dir / "view_logits.npz", paths=paths, labels=y_true, view_logits=view_logits)
 
     probabilities = F.softmax(torch.from_numpy(view_logits), dim=2).numpy()
     if args.view_mode == "single":
@@ -354,7 +396,7 @@ def parse_batch_args():
     parser.add_argument("--result_root", default="/root/project/dataset/result")
     parser.add_argument(
         "--npy_dir",
-        default="/root/project/dataset/npy_path/consensus/modify_same_as_orig",
+        default="/root/project/dataset/npy_path/consensus/sqrt/modify_same_as_orig",
     )
     parser.add_argument("--best_name", default="best_val_macro_f1.pth")
     parser.add_argument("--batch", default=16, type=int)
@@ -363,9 +405,15 @@ def parse_batch_args():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--shift_ratio", default=0.15, type=float)
     parser.add_argument("--multi_loss", default="wce", choices=("ce", "wce", "focal"))
+    parser.add_argument(
+        "--single_loss",
+        default="wce",
+        choices=("ce", "wce", "focal", "all"),
+        help="Single-ROI loss line to evaluate; defaults to WCE with the Multi-ROI run.",
+    )
     parser.add_argument("--skip_single", action="store_true")
     parser.add_argument("--skip_missing", action="store_true")
-    parser.add_argument("--skip_existing", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Re-run checkpoints with complete saved inference.")
     parser.add_argument("--dry_run", action="store_true")
     return parser.parse_args()
 
@@ -386,6 +434,8 @@ def build_jobs(args):
             crop_method = relative.parts[0]
             run_dir = checkpoint.parent.name
             loss = run_dir.split("_seed", maxsplit=1)[0]
+            if args.single_loss != "all" and loss != args.single_loss:
+                continue
             seed = 0 if run_dir == loss else int(run_dir.rsplit("_seed", maxsplit=1)[1])
             jobs.append(("single", crop_method, loss, seed, checkpoint, checkpoint.parent))
 
@@ -423,7 +473,24 @@ def make_job_args(batch_args, crop_method, checkpoint, output_dir, view_mode):
         cache_bbox=True,
         bbox_cache_workers=16,
         save_view_logits=True,
+        reuse_cached_logits=not batch_args.force,
     )
+
+
+def inference_complete(output_dir, view_mode):
+    required = [
+        output_dir / "fusion_summary.json",
+        output_dir / "view_logits.npz",
+        output_dir / "metrics.json",
+        output_dir / "predictions.csv",
+    ]
+    if view_mode == "multi":
+        for subdirectory in ("logit_avg", "probs_avg", "mv"):
+            required.extend([
+                output_dir / subdirectory / "metrics.json",
+                output_dir / subdirectory / "predictions.csv",
+            ])
+    return all(path.exists() for path in required)
 
 
 def main():
@@ -442,8 +509,9 @@ def main():
                 print(message + " (skipped)")
                 continue
             raise FileNotFoundError(message)
-        if args.skip_existing and (output_dir / "fusion_summary.json").exists():
-            print(f"[SKIP] Existing result: {output_dir}")
+        view_mode = "single" if kind == "single" else "multi"
+        if not args.force and inference_complete(output_dir, view_mode):
+            print(f"[SKIP] Complete existing inference: {output_dir}")
             continue
         if args.dry_run:
             print(f"[DRY RUN] output: {output_dir}")
@@ -454,7 +522,7 @@ def main():
             crop_method,
             checkpoint,
             output_dir,
-            "single" if kind == "single" else "multi",
+            view_mode,
         ))
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -18,8 +18,8 @@ try:
     from .roi_crops import ROI_CROP_METHODS, apply_roi_crop
     from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
 except ImportError:
-    from roi_crops import ROI_CROP_METHODS, apply_roi_crop
-    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ConvNeXt.inference.roi_crops import ROI_CROP_METHODS, apply_roi_crop
+    from ConvNeXt.inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
 
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
