@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -19,19 +20,30 @@ from torchvision import transforms
 from tqdm import tqdm
 
 try:
-    from . import ConvNeXt2 as baseline
-    from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from .roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS, apply_roi_crop
+    from . import single_roi as baseline
+    from ..inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ..inference.roi_crops import (
+        DEFAULT_LETTERBOX_FILL,
+        ROI_CROP_METHODS,
+        apply_roi_crop,
+    )
 except ImportError:
-    import ConvNeXt2 as baseline
-    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS, apply_roi_crop
+    PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from ConvNeXt.training import single_roi as baseline
+    from ConvNeXt.inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ConvNeXt.inference.roi_crops import (
+        DEFAULT_LETTERBOX_FILL,
+        ROI_CROP_METHODS,
+        apply_roi_crop,
+    )
 
 
-# Keep these training settings identical to ConvNeXt2.py for a controlled comparison.
+# Keep these training settings identical to single_roi.py for a controlled comparison.
 IMG_SIZE = baseline.IMG_SIZE
-NPY_DIR = "/root/project/dataset/npy_path/consensus/modify_same_as_orig"
-SAVE_DIR = "/root/project/dataset/train/modify/27view/roi_resize/focal"
+NPY_DIR = ""
+SAVE_DIR = "outputs/multi_roi"
 LOG_PATH = os.path.join(SAVE_DIR, "train_log.csv")
 
 NUM_CLASSES = baseline.NUM_CLASSES
@@ -45,6 +57,7 @@ PREFETCH_FACTOR = 2
 PERSISTENT_WORKERS = baseline.PERSISTENT_WORKERS
 USE_CHANNELS_LAST = baseline.USE_CHANNELS_LAST
 USE_COMPILE = baseline.USE_COMPILE
+EVALUATE_TEST = False
 
 WEIGHT_DECAY = baseline.WEIGHT_DECAY
 LR_HEAD = baseline.LR_HEAD
@@ -287,7 +300,7 @@ def build_transforms(model):
 
 def save_config() -> None:
     config = {
-        "comparison_baseline": "ConvNeXt/ConvNeXt2.py",
+        "comparison_baseline": "ConvNeXt/training/single_roi.py",
         "controlled_difference": "random 27-view ROI crop on train split only",
         "npy_dir": NPY_DIR,
         "save_dir": SAVE_DIR,
@@ -522,9 +535,15 @@ def main():
                 print(f"Early Stopping triggered at Epoch {epoch + 1}")
                 break
 
+    if not EVALUATE_TEST:
+        print("[DONE] Training finished. Test evaluation was not requested.")
+        return
+
     best_test_path = os.path.join(SAVE_DIR, "best_val_macro_f1.pth")
     print(f"\n[Test] Loading best Macro F1 model from {best_test_path}")
-    model.load_state_dict(torch.load(best_test_path, map_location="cpu"))
+    model.load_state_dict(
+        torch.load(best_test_path, map_location="cpu", weights_only=True)
+    )
     model.to(device)
     model.eval()
 

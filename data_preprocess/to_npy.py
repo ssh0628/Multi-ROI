@@ -1,24 +1,6 @@
-# data_preprocess/to_npy.py
-"""
-Build plain ConvNeXt-friendly NPY caches from either:
-  1) flat class folders:
-       dataset_root/
-         A1/
-         A2/
-         ...
-  2) pre-split folders:
-       dataset_root/
-         train/A1/
-         val/A1/
-         test/A1/
+"""Build path/label NPY caches from flat or pre-split class folders."""
 
-Default behavior is plain path/label cache generation without sqrt sampling.
-The output format matches the training scripts in this repository:
-  - train_paths.npy / train_labels.npy
-  - val_paths.npy / val_labels.npy
-  - test_paths.npy / test_labels.npy
-  - classes.json
-"""
+from __future__ import annotations
 
 import argparse
 import json
@@ -27,324 +9,306 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFile
-
-try:
-    from tqdm import tqdm
-except ImportError:
-    def tqdm(iterable, **_kwargs):
-        return iterable
+from tqdm import tqdm
 
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
-
-IMG_EXTS = {".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG"}
-SPLIT_NAMES = ("train", "val", "test")
+IMG_EXTS = {".jpg", ".jpeg", ".png"}
+DEFAULT_CLASSES = "A1,A2,A3,A4,A5,A6,A7"
 
 
-def str2bool(value):
+def str2bool(value: str | bool) -> bool:
     if isinstance(value, bool):
         return value
-    value = str(value).strip().lower()
-    if value in ("true", "1", "yes", "y"):
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "y"}:
         return True
-    if value in ("false", "0", "no", "n"):
+    if normalized in {"false", "0", "no", "n"}:
         return False
     raise argparse.ArgumentTypeError("boolean value expected: true/false")
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(
-        description="Build plain NPY caches for ConvNeXt from flat class folders or existing split folders."
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build train/val/test path and label NPY files from flat class "
+            "folders or an existing split."
+        )
     )
-    ap.add_argument(
+    parser.add_argument(
         "--dataset_root",
-        default="/root/project/dataset/original",
-        type=str,
-        help="Dataset root. Supports either flat class folders or train/val/test/class layout.",
+        required=True,
+        help=(
+            "Dataset root containing either {class}/... or "
+            "{split}/{class}/... folders."
+        ),
     )
-    ap.add_argument(
+    parser.add_argument(
         "--out_dir",
-        default="/root/project/dataset/cache_npy",
-        type=str,
-        help="Output directory for ConvNeXt *_paths.npy / *_labels.npy files.",
+        required=True,
+        help="Output directory for NPY files and build reports.",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--classes",
-        default="A1,A2,A3,A4,A5,A6,A7",
-        type=str,
-        help="Comma-separated class names. If empty, auto-detect from dataset_root.",
+        default=DEFAULT_CLASSES,
+        help="Comma-separated class names. Pass an empty string to auto-detect.",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--splits",
         default="train,val,test",
-        type=str,
-        help="Comma-separated split names to generate or read.",
+        help="Comma-separated split names.",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--split_ratios",
         default="7,1.5,1.5",
-        type=str,
-        help="Comma-separated split ratios. Used only for flat class folders.",
+        help="Ratios used only when splitting a flat dataset.",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--use_existing_split",
+        type=str2bool,
+        default=None,
+        help=(
+            "true: read {split}/{class}; false: split flat {class} folders; "
+            "omitted: auto-detect from dataset_root."
+        ),
+    )
+    parser.add_argument(
+        "--use_sqrt",
         type=str2bool,
         default=True,
         help=(
-            "true: read existing dataset_root/{train,val,test}/{class} folders. "
-            "false: split flat dataset_root/{class} folders using --split_ratios. "
-            "If omitted, layout is auto-detected."
+            "true: apply sqrt-based class downsampling inside every split; "
+            "false: keep all samples."
         ),
     )
-    ap.add_argument(
+    parser.add_argument(
         "--seed",
-        default=0,
         type=int,
-        help="Random seed used when generating train/val/test from flat class folders.",
+        default=0,
+        help="Seed used for flat splitting and sqrt sampling.",
     )
-    ap.add_argument(
-        "--mode",
-        type=str,
-        default="paths",
-        choices=["paths", "images"],
-        help="paths: save paths+labels. images: also save resized image memmaps.",
-    )
-    ap.add_argument("--imgsz", type=int, default=224)
-    ap.add_argument("--dtype", type=str, default="uint8", choices=["uint8", "float32"])
-    return ap.parse_args()
+    return parser.parse_args()
 
 
-def list_images(root: Path) -> list[Path]:
-    return [
-        p
-        for p in root.rglob("*")
-        if p.is_file() and p.suffix in IMG_EXTS and not p.name.startswith(".nfs")
-    ]
+def parse_csv(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-def process_image(img_path: Path, img_size: int):
-    with Image.open(img_path) as img:
-        img = img.convert("RGB")
-        if img.size != (img_size, img_size):
-            img = img.resize((img_size, img_size), resample=Image.BICUBIC)
-        return np.asarray(img)
-
-
-def parse_csv_list(raw: str) -> list[str]:
-    return [x.strip() for x in raw.split(",") if x.strip()]
-
-
-def parse_split_config(args: argparse.Namespace) -> tuple[list[str], list[float]]:
-    splits = parse_csv_list(args.splits)
-    ratios = [float(x.strip()) for x in args.split_ratios.split(",") if x.strip()]
+def parse_configuration(args: argparse.Namespace) -> tuple[list[str], list[float]]:
+    splits = parse_csv(args.splits)
+    ratios = [float(item) for item in parse_csv(args.split_ratios)]
+    if not splits:
+        raise ValueError("--splits must contain at least one split")
+    if len(set(splits)) != len(splits):
+        raise ValueError(f"--splits contains duplicates: {splits}")
     if len(splits) != len(ratios):
         raise ValueError(
-            f"--splits and --split_ratios length mismatch: {len(splits)} vs {len(ratios)}"
+            f"--splits and --split_ratios length mismatch: "
+            f"{len(splits)} vs {len(ratios)}"
         )
-    if any(r <= 0 for r in ratios):
+    if any(ratio <= 0 for ratio in ratios):
         raise ValueError(f"--split_ratios must be positive: {ratios}")
     return splits, ratios
 
 
-def split_counts(n: int, ratios: list[float]) -> list[int]:
-    total = sum(ratios)
-    raw = [n * r / total for r in ratios]
-    base = [int(np.floor(x)) for x in raw]
-    remain = n - sum(base)
-    frac_order = sorted(
-        range(len(ratios)),
-        key=lambda i: (raw[i] - base[i], -i),
-        reverse=True,
+def list_images(root: Path) -> list[str]:
+    if not root.is_dir():
+        return []
+    return sorted(
+        str(path)
+        for path in root.rglob("*")
+        if path.is_file()
+        and path.suffix.lower() in IMG_EXTS
+        and not path.name.startswith(".nfs")
     )
-    for i in range(remain):
-        base[frac_order[i % len(frac_order)]] += 1
-    return base
 
 
 def detect_layout(dataset_root: Path, use_existing_split: bool | None) -> str:
-    if use_existing_split is True:
-        return "split"
-    if use_existing_split is False:
-        return "flat"
-    if (dataset_root / "train").is_dir():
-        return "split"
-    return "flat"
+    if use_existing_split is not None:
+        return "split" if use_existing_split else "flat"
+    return "split" if (dataset_root / "train").is_dir() else "flat"
 
 
-def detect_classes(dataset_root: Path, layout: str) -> list[str]:
-    if layout == "split":
-        train_dir = dataset_root / "train"
-        return sorted([d.name for d in train_dir.iterdir() if d.is_dir()])
-    return sorted([d.name for d in dataset_root.iterdir() if d.is_dir()])
-
-
-def resolve_classes(dataset_root: Path, layout: str, raw_classes: str) -> list[str]:
-    if raw_classes.strip():
-        return parse_csv_list(raw_classes)
-    return detect_classes(dataset_root, layout)
-
-
-def build_split_map_from_flat(
+def detect_classes(
     dataset_root: Path,
+    layout: str,
+    split_names: list[str],
+) -> list[str]:
+    if layout == "flat":
+        class_root = dataset_root
+    else:
+        class_root = next(
+            (
+                dataset_root / split
+                for split in split_names
+                if (dataset_root / split).is_dir()
+            ),
+            None,
+        )
+        if class_root is None:
+            return []
+    return sorted(path.name for path in class_root.iterdir() if path.is_dir())
+
+
+def resolve_classes(
+    dataset_root: Path,
+    layout: str,
+    split_names: list[str],
+    raw_classes: str,
+) -> list[str]:
+    return (
+        parse_csv(raw_classes)
+        if raw_classes.strip()
+        else detect_classes(dataset_root, layout, split_names)
+    )
+
+
+def calculate_split_counts(sample_count: int, ratios: list[float]) -> list[int]:
+    ratio_sum = sum(ratios)
+    exact = [sample_count * ratio / ratio_sum for ratio in ratios]
+    counts = [int(np.floor(value)) for value in exact]
+    remainder = sample_count - sum(counts)
+    remainder_order = sorted(
+        range(len(ratios)),
+        key=lambda index: (exact[index] - counts[index], -index),
+        reverse=True,
+    )
+    for index in remainder_order[:remainder]:
+        counts[index] += 1
+    return counts
+
+
+def build_split_map(
+    dataset_root: Path,
+    layout: str,
     classes: list[str],
     split_names: list[str],
     split_ratios: list[float],
     seed: int,
 ) -> dict[str, dict[str, list[str]]]:
-    random.seed(seed)
-    split_map = {split: {cls: [] for cls in classes} for split in split_names}
+    split_map = {
+        split: {class_name: [] for class_name in classes}
+        for split in split_names
+    }
 
-    for cls in tqdm(classes, desc="Scan classes"):
-        cls_dir = dataset_root / cls
-        if not cls_dir.exists():
-            print(f"[WARN] Missing class folder: {cls_dir}")
-            continue
+    if layout == "split":
+        for split in split_names:
+            for class_name in tqdm(classes, desc=f"Scan {split}"):
+                split_map[split][class_name] = list_images(
+                    dataset_root / split / class_name
+                )
+        return split_map
 
-        paths = [str(p) for p in sorted(list_images(cls_dir))]
-        random.shuffle(paths)
-        counts = split_counts(len(paths), split_ratios)
-
+    rng = random.Random(seed)
+    for class_name in tqdm(classes, desc="Split classes"):
+        paths = list_images(dataset_root / class_name)
+        rng.shuffle(paths)
+        counts = calculate_split_counts(len(paths), split_ratios)
         start = 0
         for split, count in zip(split_names, counts):
-            end = start + count
-            split_map[split][cls] = paths[start:end]
-            start = end
+            split_map[split][class_name] = paths[start : start + count]
+            start += count
     return split_map
 
 
-def build_split_map_from_existing(
-    dataset_root: Path,
+def calculate_sqrt_targets(counts: dict[str, int]) -> dict[str, int]:
+    nonzero_counts = [count for count in counts.values() if count > 0]
+    if not nonzero_counts:
+        return {class_name: 0 for class_name in counts}
+
+    minimum_count = min(nonzero_counts)
+    return {
+        class_name: (
+            min(int(np.floor(np.sqrt(count * minimum_count))), count)
+            if count > 0
+            else 0
+        )
+        for class_name, count in counts.items()
+    }
+
+
+def sample_split_map(
+    split_map: dict[str, dict[str, list[str]]],
     classes: list[str],
-    split_names: list[str],
-) -> dict[str, dict[str, list[str]]]:
-    split_map = {split: {cls: [] for cls in classes} for split in split_names}
+    use_sqrt: bool,
+    seed: int,
+) -> tuple[
+    dict[str, dict[str, list[str]]],
+    dict[str, dict[str, int]],
+    dict[str, dict[str, int]],
+]:
+    rng = random.Random(seed)
+    sampled_map: dict[str, dict[str, list[str]]] = {}
+    counts_before: dict[str, dict[str, int]] = {}
+    targets_by_split: dict[str, dict[str, int]] = {}
 
-    for split in split_names:
-        split_dir = dataset_root / split
-        if not split_dir.exists():
-            print(f"[WARN] Missing split folder: {split_dir}")
-            continue
+    for split, per_class in split_map.items():
+        counts = {
+            class_name: len(per_class[class_name]) for class_name in classes
+        }
+        targets = calculate_sqrt_targets(counts) if use_sqrt else counts.copy()
+        counts_before[split] = counts
+        targets_by_split[split] = targets
+        sampled_map[split] = {}
 
-        for cls in tqdm(classes, desc=f"Scan {split}"):
-            cls_dir = split_dir / cls
-            if not cls_dir.exists():
-                continue
-            split_map[split][cls] = [str(p) for p in sorted(list_images(cls_dir))]
-    return split_map
+        for class_name in classes:
+            paths = per_class[class_name]
+            target = targets[class_name]
+            selected = (
+                paths if target == len(paths) else rng.sample(paths, target)
+            )
+            sampled_map[split][class_name] = sorted(selected)
+
+    return sampled_map, counts_before, targets_by_split
 
 
-def save_paths_cache(
+def save_npy_files(
     out_dir: Path,
     split_map: dict[str, dict[str, list[str]]],
     classes: list[str],
 ) -> dict[str, dict[str, int]]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    class2idx = {c: i for i, c in enumerate(classes)}
     (out_dir / "classes.json").write_text(
         json.dumps({"classes": classes}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    split_counts_by_class: dict[str, dict[str, int]] = {}
+    class_to_index = {class_name: index for index, class_name in enumerate(classes)}
+    saved_counts: dict[str, dict[str, int]] = {}
 
     for split, per_class in split_map.items():
         paths: list[str] = []
-        labels: list[int] = []
-        split_counts_by_class[split] = {}
+        label_parts: list[np.ndarray] = []
+        saved_counts[split] = {}
 
-        for cls in tqdm(classes, desc=f"Build {split}"):
-            cls_paths = per_class.get(cls, [])
-            split_counts_by_class[split][cls] = len(cls_paths)
-            paths.extend(cls_paths)
-            labels.extend([class2idx[cls]] * len(cls_paths))
+        for class_name in classes:
+            class_paths = per_class[class_name]
+            saved_counts[split][class_name] = len(class_paths)
+            paths.extend(class_paths)
+            label_parts.append(
+                np.full(
+                    len(class_paths),
+                    class_to_index[class_name],
+                    dtype=np.int64,
+                )
+            )
 
-        paths_np = np.array(paths, dtype=np.str_)
-        labels_np = np.array(labels, dtype=np.int64)
-        np.save(out_dir / f"{split}_paths.npy", paths_np)
-        np.save(out_dir / f"{split}_labels.npy", labels_np)
-        print(f"[OK] {split}: saved {len(paths_np)} samples -> {out_dir}")
-
-    return split_counts_by_class
-
-
-def save_images_cache(
-    out_dir: Path,
-    split_map: dict[str, dict[str, list[str]]],
-    classes: list[str],
-    img_size: int,
-    dtype: str,
-):
-    np_dtype = np.uint8 if dtype == "uint8" else np.float32
-
-    for split, per_class in split_map.items():
-        candidates: list[tuple[Path, int]] = []
-        for cls_idx, cls in enumerate(classes):
-            for p in per_class.get(cls, []):
-                candidates.append((Path(p), cls_idx))
-
-        if not candidates:
-            print(f"[WARN] {split}: no images found")
-            continue
-
-        valid_items: list[tuple[Path, int]] = []
-        stats = {"total": len(candidates), "valid": 0, "dropped": 0, "errors": []}
-
-        print(f"[{split}] Pass 1: validating {len(candidates)} samples...")
-        for img_path, label in tqdm(candidates, desc=f"Validate {split}"):
-            try:
-                _ = process_image(img_path, img_size)
-                valid_items.append((img_path, label))
-                stats["valid"] += 1
-            except Exception as e:
-                stats["dropped"] += 1
-                if len(stats["errors"]) < 10:
-                    stats["errors"].append(f"{img_path.name}: {e}")
-
-        if not valid_items:
-            print(f"[ERR] {split}: no valid images after validation")
-            continue
-
-        print(f"[{split}] Pass 2: writing {len(valid_items)} samples...")
-        dat_path = out_dir / f"{split}_images.dat"
-        x_mem = np.memmap(
-            dat_path,
-            mode="w+",
-            dtype=np_dtype,
-            shape=(len(valid_items), img_size, img_size, 3),
+        labels = (
+            np.concatenate(label_parts)
+            if label_parts
+            else np.empty(0, dtype=np.int64)
         )
-        y = np.zeros((len(valid_items),), dtype=np.int64)
-        paths = np.empty((len(valid_items),), dtype=np.str_)
+        paths_array = np.asarray(paths, dtype=np.str_)
+        if len(paths_array) != len(labels):
+            raise RuntimeError(
+                f"{split}: path/label length mismatch "
+                f"({len(paths_array)} != {len(labels)})"
+            )
 
-        for i, (img_path, label) in enumerate(tqdm(valid_items, desc=f"Write {split}")):
-            arr = process_image(img_path, img_size)
-            if np_dtype == np.float32:
-                arr = arr.astype(np.float32) / 255.0
-            else:
-                arr = arr.astype(np.uint8)
-            x_mem[i] = arr
-            y[i] = label
-            paths[i] = str(img_path)
+        np.save(out_dir / f"{split}_paths.npy", paths_array)
+        np.save(out_dir / f"{split}_labels.npy", labels)
+        print(f"[OK] {split}: saved {len(labels)} samples")
 
-        x_mem.flush()
-        np.save(out_dir / f"{split}_labels.npy", y)
-        np.save(out_dir / f"{split}_paths.npy", paths)
-
-        meta = {
-            "split": split,
-            "shape": [int(len(valid_items)), int(img_size), int(img_size), 3],
-            "dtype": dtype,
-            "count": int(len(valid_items)),
-            "stats": stats,
-            "data_file": f"{split}_images.dat",
-            "labels_file": f"{split}_labels.npy",
-            "paths_file": f"{split}_paths.npy",
-        }
-        (out_dir / f"{split}_meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        print(f"[OK] {split}: image cache saved")
+    return saved_counts
 
 
 def write_reports(
@@ -355,21 +319,26 @@ def write_reports(
     split_names: list[str],
     split_ratios: list[float],
     seed: int,
-    split_counts_by_class: dict[str, dict[str, int]],
-    use_existing_split: bool | None,
-):
+    use_sqrt: bool,
+    counts_before: dict[str, dict[str, int]],
+    targets_by_split: dict[str, dict[str, int]],
+    saved_counts: dict[str, dict[str, int]],
+) -> None:
     summary = {
         "dataset_root": str(dataset_root),
         "out_dir": str(out_dir),
         "layout": layout,
-        "use_existing_split": use_existing_split,
+        "use_existing_split": layout == "split",
+        "use_sqrt": use_sqrt,
         "classes": classes,
         "splits": split_names,
         "split_ratios": split_ratios,
         "seed": seed,
-        "counts_by_split": split_counts_by_class,
+        "counts_before_sampling": counts_before,
+        "targets": targets_by_split,
+        "counts_by_split": saved_counts,
         "totals_by_split": {
-            split: int(sum(split_counts_by_class.get(split, {}).values()))
+            split: int(sum(saved_counts[split].values()))
             for split in split_names
         },
     }
@@ -384,65 +353,76 @@ def write_reports(
         f"dataset_root: {dataset_root}",
         f"out_dir: {out_dir}",
         f"layout: {layout}",
-        f"use_existing_split: {use_existing_split}",
+        f"use_existing_split: {layout == 'split'}",
+        f"use_sqrt: {use_sqrt}",
         f"classes: {', '.join(classes)}",
         f"splits: {', '.join(split_names)}",
-        f"split_ratios: {', '.join(str(x) for x in split_ratios)}",
+        f"split_ratios: {', '.join(str(ratio) for ratio in split_ratios)}",
         f"seed: {seed}",
         "",
         "[Split Summary]",
     ]
     for split in split_names:
-        lines.append(f"{split}: {summary['totals_by_split'][split]}")
-        for cls in classes:
-            lines.append(f"  {cls}: {split_counts_by_class.get(split, {}).get(cls, 0)}")
+        lines.append(f"{split}:")
+        lines.append(f"  saved_total: {summary['totals_by_split'][split]}")
+        lines.append("  counts_before_sampling:")
+        for class_name in classes:
+            lines.append(f"    {class_name}: {counts_before[split][class_name]}")
+        lines.append("  targets:")
+        for class_name in classes:
+            lines.append(f"    {class_name}: {targets_by_split[split][class_name]}")
 
-    (out_dir / "split_config.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[OK] Wrote {(out_dir / 'split_config.json')}")
-    print(f"[OK] Wrote {(out_dir / 'split_config.txt')}")
+    (out_dir / "split_config.txt").write_text(
+        "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Reports saved to {out_dir}")
 
 
-def main():
+def main() -> None:
     args = parse_args()
     dataset_root = Path(args.dataset_root)
     out_dir = Path(args.out_dir)
-    split_names, split_ratios = parse_split_config(args)
 
-    if not dataset_root.exists():
+    if not dataset_root.is_dir():
         print(f"[ERR] Dataset root not found: {dataset_root}")
         sys.exit(1)
 
+    split_names, split_ratios = parse_configuration(args)
     layout = detect_layout(dataset_root, args.use_existing_split)
-    classes = resolve_classes(dataset_root, layout, args.classes)
+    classes = resolve_classes(
+        dataset_root,
+        layout,
+        split_names,
+        args.classes,
+    )
     if not classes:
         print("[ERR] No classes found.")
         sys.exit(1)
 
-    print(f"[Info] dataset_root={dataset_root}")
-    print(f"[Info] out_dir={out_dir}")
-    print(f"[Info] layout={layout}")
-    print(f"[Info] use_existing_split={args.use_existing_split}")
-    print(f"[Info] classes={classes}")
-    print(f"[Info] splits={split_names}")
-    print(f"[Info] split_ratios={split_ratios}")
-    print(f"[Info] seed={args.seed}")
+    print(f"[INFO] dataset_root={dataset_root}")
+    print(f"[INFO] out_dir={out_dir}")
+    print(f"[INFO] layout={layout}")
+    print(f"[INFO] classes={classes}")
+    print(f"[INFO] splits={split_names}")
+    print(f"[INFO] use_sqrt={args.use_sqrt}")
+    print(f"[INFO] seed={args.seed}")
 
-    if layout == "flat":
-        split_map = build_split_map_from_flat(
-            dataset_root=dataset_root,
-            classes=classes,
-            split_names=split_names,
-            split_ratios=split_ratios,
-            seed=args.seed,
-        )
-    else:
-        split_map = build_split_map_from_existing(
-            dataset_root=dataset_root,
-            classes=classes,
-            split_names=split_names,
-        )
-
-    split_counts_by_class = save_paths_cache(out_dir, split_map, classes)
+    split_map = build_split_map(
+        dataset_root=dataset_root,
+        layout=layout,
+        classes=classes,
+        split_names=split_names,
+        split_ratios=split_ratios,
+        seed=args.seed,
+    )
+    sampled_map, counts_before, targets_by_split = sample_split_map(
+        split_map=split_map,
+        classes=classes,
+        use_sqrt=args.use_sqrt,
+        seed=args.seed,
+    )
+    saved_counts = save_npy_files(out_dir, sampled_map, classes)
     write_reports(
         out_dir=out_dir,
         dataset_root=dataset_root,
@@ -451,18 +431,11 @@ def main():
         split_names=split_names,
         split_ratios=split_ratios,
         seed=args.seed,
-        split_counts_by_class=split_counts_by_class,
-        use_existing_split=args.use_existing_split,
+        use_sqrt=args.use_sqrt,
+        counts_before=counts_before,
+        targets_by_split=targets_by_split,
+        saved_counts=saved_counts,
     )
-
-    if args.mode == "images":
-        save_images_cache(
-            out_dir=out_dir,
-            split_map=split_map,
-            classes=classes,
-            img_size=args.imgsz,
-            dtype=args.dtype,
-        )
 
 
 if __name__ == "__main__":

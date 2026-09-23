@@ -30,7 +30,7 @@ from torchvision import transforms
 try:
     from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
     from .roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS
-    from .ConvNeXt_inference import (
+    from .evaluate_single import (
         extract_roi_box,
         find_json_for_image,
         normalize_rows,
@@ -40,7 +40,7 @@ try:
 except ImportError:
     from ConvNeXt.inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
     from ConvNeXt.inference.roi_crops import DEFAULT_LETTERBOX_FILL, ROI_CROP_METHODS
-    from ConvNeXt.inference.ConvNeXt_inference import (
+    from ConvNeXt.inference.evaluate_single import (
         extract_roi_box,
         find_json_for_image,
         normalize_rows,
@@ -321,7 +321,9 @@ def run_one(args):
             num_classes=num_classes,
             drop_path_rate=args.drop_path,
         ).to(device)
-        state = strip_module_prefix(torch.load(ckpt, map_location="cpu"))
+        state = strip_module_prefix(
+            torch.load(ckpt, map_location="cpu", weights_only=True)
+        )
         model.load_state_dict(state, strict=True)
         model.eval()
         data_config = resolve_data_config({}, model=model)
@@ -393,11 +395,8 @@ def parse_batch_args():
     parser = argparse.ArgumentParser(
         description="Evaluate all required checkpoints without repeated fusion forwards."
     )
-    parser.add_argument("--result_root", default="/root/project/dataset/result")
-    parser.add_argument(
-        "--npy_dir",
-        default="/root/project/dataset/npy_path/consensus/sqrt/modify_same_as_orig",
-    )
+    parser.add_argument("--result_root", required=True)
+    parser.add_argument("--npy_dir", required=True)
     parser.add_argument("--best_name", default="best_val_macro_f1.pth")
     parser.add_argument("--batch", default=16, type=int)
     parser.add_argument("--forward_batch", default=128, type=int)

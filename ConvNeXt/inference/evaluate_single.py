@@ -1,10 +1,9 @@
-# inference/ConvNeXt_inference.py
+"""Evaluate a checkpoint with one deterministic ROI per sample."""
 import argparse
 import json
 import random
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image, ImageFile
@@ -187,6 +186,8 @@ def normalize_rows(cm: np.ndarray):
 
 
 def plot_cm(cm, classes, save_path: Path, title: str):
+    import matplotlib.pyplot as plt
+
     plt.figure()
     plt.imshow(cm)
     plt.title(title)
@@ -215,8 +216,8 @@ def strip_module_prefix(state_dict: dict):
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="/root/project/result/train/27view/roi_resize/focal/best_val_macro_f1.pth", type=str)
-    ap.add_argument("--npy_dir", default="/root/project/dataset/npy_path/consensus/modify_same_as_orig", type=str)
+    ap.add_argument("--ckpt", required=True, type=str)
+    ap.add_argument("--npy_dir", required=True, type=str)
     ap.add_argument("--split", default="test", choices=["train", "val", "test"])
     ap.add_argument("--model_name", default="convnextv2_tiny.fcmae_ft_in22k_in1k", type=str)
     ap.add_argument("--drop_path", default=0.2, type=float)
@@ -226,7 +227,7 @@ def parse_args():
     ap.add_argument("--cache_bbox", default=True, type=str2bool)
     ap.add_argument("--bbox_cache_workers", default=16, type=int)
     ap.add_argument("--device", default="cuda:0", type=str)
-    ap.add_argument("--out_dir", default="/root/project/dataset/result/single_train_single_test/roi_resize/focal", type=str)
+    ap.add_argument("--out_dir", required=True, type=str)
     ap.add_argument("--roi_mode", default="roi", choices=["full", "roi", "extended", "offset"])
     ap.add_argument(
         "--roi_crop_method",
@@ -276,7 +277,7 @@ def main():
         drop_path_rate=args.drop_path,
     ).to(device)
 
-    state = torch.load(str(ckpt), map_location="cpu")
+    state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
     state = strip_module_prefix(state)
     model.load_state_dict(state, strict=True)
     model.eval()

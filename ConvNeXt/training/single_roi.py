@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -19,16 +20,19 @@ from torchvision import transforms
 from tqdm import tqdm
 
 try:
-    from .bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from .roi_crops import ROI_CROP_METHODS, apply_roi_crop
+    from ..inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ..inference.roi_crops import ROI_CROP_METHODS, apply_roi_crop
 except ImportError:
-    from bbox_cache import clamp_bbox, load_or_build_bbox_cache
-    from roi_crops import ROI_CROP_METHODS, apply_roi_crop
+    PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from ConvNeXt.inference.bbox_cache import clamp_bbox, load_or_build_bbox_cache
+    from ConvNeXt.inference.roi_crops import ROI_CROP_METHODS, apply_roi_crop
 
 
 IMG_SIZE = 224
-NPY_DIR = "/root/project/dataset/npy_path/consensus/modify_same_as_orig"
-SAVE_DIR = "/root/project/dataset/result/train/modify/single_roi/roi_resize/focal"
+NPY_DIR = ""
+SAVE_DIR = "outputs/single_roi"
 LOG_PATH = os.path.join(SAVE_DIR, "train_log.csv")
 
 NUM_CLASSES = 7
@@ -42,6 +46,7 @@ PREFETCH_FACTOR = 2
 PERSISTENT_WORKERS = True
 USE_CHANNELS_LAST = True
 USE_COMPILE = False
+EVALUATE_TEST = False
 
 WEIGHT_DECAY = 0.1
 LR_HEAD = 1e-3
@@ -52,7 +57,7 @@ DROP_PATH_RATE = 0.2
 
 LOSS_NAME = "ce"  # "ce", "wce", "focal"
 ROI_MODE = "roi"  # "full", "roi", "extended", "offset"
-ROI_CROP_METHOD = "roi_resizse"  # "roi_resize", "aspect_letterbox", "square_context"
+ROI_CROP_METHOD = "roi_resize"  # "roi_resize", "aspect_letterbox", "square_context"
 
 DROP_MIN_SIDE = 20
 EXT_RATIO = 1.5
@@ -493,9 +498,15 @@ def main():
                 print(f"Early Stopping triggered at Epoch {epoch + 1}")
                 break
 
+    if not EVALUATE_TEST:
+        print("[DONE] Training finished. Test evaluation was not requested.")
+        return
+
     best_test_path = os.path.join(SAVE_DIR, "best_val_macro_f1.pth")
     print(f"\n[Test] Loading best Macro F1 model from {best_test_path}")
-    model.load_state_dict(torch.load(best_test_path, map_location="cpu"))
+    model.load_state_dict(
+        torch.load(best_test_path, map_location="cpu", weights_only=True)
+    )
     model.to(device)
     model.eval()
 

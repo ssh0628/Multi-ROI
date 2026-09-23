@@ -193,7 +193,12 @@ def create_app() -> FastAPI:
 app = create_app()
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Run the API with a single worker so one model instance owns the GPU."""
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=8000, workers=1)
+
+
+if __name__ == "__main__":
+    run()
