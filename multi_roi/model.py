@@ -10,6 +10,19 @@ IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
 
 
+def resolve_device(device: str = "auto") -> torch.device:
+    """Use CUDA when available; keep CPU execution usable without CLI overrides."""
+    if device == "auto":
+        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    resolved = torch.device(device)
+    if resolved.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable; use --device auto or cpu")
+        if resolved.index is not None and resolved.index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device index is unavailable: {resolved}")
+    return resolved
+
+
 def build_model(
     num_classes: int = 7,
     pretrained: bool = True,

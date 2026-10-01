@@ -20,10 +20,6 @@ wheels/
 /API/
 experiment_folder/
 
-# Reference photos remain local unless redistribution is explicitly approved
-/figure/*
-!/figure/flow_chart.png
-
 # Datasets, caches, checkpoints, and generated reports
 data/
 datasets/

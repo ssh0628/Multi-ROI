@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from .data import ROIDataset
+from .model import resolve_device
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class TrainConfig:
     workers: int = 32
     loss: str = "wce"
     seed: int = 0
-    device: str = "cuda:0"
+    device: str = "auto"
 
     def __post_init__(self) -> None:
         if self.epochs <= 0 or self.patience <= 0 or not 0 <= self.freeze_epochs < self.epochs:
@@ -150,9 +151,7 @@ def fit(
     output_dir = Path(output_dir)
     if output_dir.is_dir() and any(output_dir.iterdir()):
         raise FileExistsError(f"Use an empty output directory: {output_dir}")
-    device = torch.device(config.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable; select --device cpu")
+    device = resolve_device(config.device)
     seed_everything(config.seed)
     model = model.to(device)
     if device.type == "cuda":
@@ -197,6 +196,7 @@ def fit(
         "mode": train_data.mode,
         "classes": classes,
     }
+    run_config["training"]["device"] = str(device)
     (output_dir / "config.json").write_text(json.dumps(run_config, indent=2) + "\n")
     best_score, best_epoch, stalled = -1.0, 0, 0
     columns = (
