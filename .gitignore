@@ -16,8 +16,13 @@ wheels/
 .idea/
 .vscode/
 
-# Research scratch space (kept locally, excluded from the public repository)
+# Local archive of the previous application and experiments
+/API/
 experiment_folder/
+
+# Reference photos remain local unless redistribution is explicitly approved
+/figure/*
+!/figure/flow_chart.png
 
 # Datasets, caches, checkpoints, and generated reports
 data/
@@ -31,4 +36,3 @@ runs/
 *.pth
 *.ckpt
 *.log
-serving/ckpt/
