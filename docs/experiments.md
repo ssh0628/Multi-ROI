@@ -1,21 +1,21 @@
 # 실험 기록
 
 - 기존 실험 기록; 공개 코드 정리 이후 GPU 재학습·재측정하지 않음
-- 최종 조건: **Modify 공통 부분집합의 제곱근 다운샘플링 + Aspect Letterbox + WCE + Logit Average**
-- 모델 초기화 시드 `0 / 10 / 20`; 데이터 분할은 고정
-- 표준편차: 모집단 표준편차, `ddof=0`
+- 최종 조건: **Modify paired sqrt subset + Aspect Letterbox + WCE + Logit Average**
+- 모델 초기화 seed `0 / 10 / 20`; 데이터 split은 고정
+- 표준편차: population standard deviation, `ddof=0`
 
 ## 데이터 구성
 
-- Original / Modify 양쪽에서 **동일 클래스 내부의 동일 파일명(stem)**만 선별
-- 공통 샘플 `103,101` → `70 / 15 / 15` 분할 → 제곱근 기반 고정 다운샘플링
-- 온라인 샘플러가 아니며 에포크마다 부분집합을 재추출하지 않음
+- Original / Modify 양쪽에서 **동일 class 내부의 동일 filename stem**만 선별
+- 공통 샘플 `103,101` → `70 / 15 / 15` split → 고정 sqrt downsampling
+- online sampler가 아니며 epoch마다 subset을 재추출하지 않음
 
-| 분할 | A1 | A2 | A3 | A4 | A5 | A6 | A7 | 합계 |
+| Split | A1 | A2 | A3 | A4 | A5 | A6 | A7 | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 학습 | 6,366 | 6,589 | 6,482 | 2,462 | 2,400 | 3,706 | 4,656 | 32,661 |
-| 검증 | 1,365 | 1,412 | 1,390 | 528 | 515 | 794 | 998 | 7,002 |
-| 평가 | 1,363 | 1,411 | 1,388 | 527 | 514 | 794 | 997 | 6,994 |
+| Train | 6,366 | 6,589 | 6,482 | 2,462 | 2,400 | 3,706 | 4,656 | 32,661 |
+| Validation | 1,365 | 1,412 | 1,390 | 528 | 515 | 794 | 998 | 7,002 |
+| Test | 1,363 | 1,411 | 1,388 | 527 | 514 | 794 | 997 | 6,994 |
 
 | 클래스 | 병변 |
 |---|---|
@@ -31,28 +31,28 @@
 
 | 항목 | 설정 |
 |---|---|
-| 기본 모델 | ConvNeXt V2 Tiny · `convnextv2_tiny.fcmae_ft_in22k_in1k` |
-| 사전 학습 가중치 | 사용 |
-| 입력 | 224 × 224 · ImageNet 평균/표준편차 정규화 |
-| 손실 함수 | Weighted CE · 클래스 빈도의 제곱근 역수 가중치 |
-| 최적화 / 학습률 스케줄러 | AdamW / Cosine Annealing |
-| 가중치 감쇠 / Drop Path | 0.1 / 0.2 |
-| 배치 크기 / 데이터 로딩 워커 | 128 / 32 |
-| 최대 에포크 / 조기 종료 대기 횟수 | 200 / 10 |
-| 1~5 에포크 | Backbone 고정 · 분류 헤드 학습률 `1e-3` |
-| 6 에포크 이후 | 전체 미세 조정 · 학습률 `3e-5`에서 `1e-6`으로 감소 |
-| 체크포인트 선택 | 검증 Macro F1 최고점 |
+| Backbone | ConvNeXt V2 Tiny · `convnextv2_tiny.fcmae_ft_in22k_in1k` |
+| Pretrained | True |
+| Input | 224 × 224 · ImageNet mean/std normalization |
+| Loss | Weighted CE · inverse-square-root class frequency |
+| Optimizer / Scheduler | AdamW / Cosine Annealing |
+| Weight Decay / Drop Path | 0.1 / 0.2 |
+| Batch Size / Workers | 128 / 32 |
+| Max Epochs / Patience | 200 / 10 |
+| Epoch 1~5 | Backbone freeze · head LR `1e-3` |
+| Epoch 6~ | Full fine-tuning · LR `3e-5`에서 `1e-6`으로 감소 |
+| Checkpoint 선택 | Best validation Macro F1 |
 
 ## 성능 지표
 
-| 시드 | 정확도 (%) | Macro F1 (%) |
+| Seed | Accuracy (%) | Macro F1 (%) |
 |---:|---:|---:|
 | 0 | 80.21 | 81.77 |
 | 10 | 80.24 | 81.60 |
 | 20 | 79.83 | 81.36 |
-| **평균 ± 표준편차** | **80.09 ± 0.19** | **81.58 ± 0.17** |
+| **Mean ± Std** | **80.09 ± 0.19** | **81.58 ± 0.17** |
 
-| 클래스 | F1 평균 ± 표준편차 (%) |
+| Class | F1 Mean ± Std (%) |
 |---|---:|
 | A1 | 75.73 ± 0.62 |
 | A2 | 75.85 ± 0.23 |
@@ -62,22 +62,22 @@
 | A6 | 89.79 ± 0.18 |
 | A7 | 87.56 ± 0.41 |
 
-- 클래스별 값은 해당 클래스 F1; Macro F1은 클래스 F1의 비가중 평균
-- 동일 평가 부분집합의 시드 변동성 평가이며 외부 검증이 아님
-- 영역 추출 방식·손실 함수·융합 방식을 평가 데이터에서 탐색했으므로 선택된 결과에 선택 편향이 있음
+- class별 값은 해당 class F1; Macro F1은 class F1의 비가중 평균
+- 동일 test subset의 seed 변동성 평가이며 external validation은 아님
+- crop/loss/fusion을 test에서 탐색했으므로 선택된 결과에 selection bias가 있음
 
 ## 실행 시간
 
-| 단계 | 방법 | 모델 순전파 FLOPs / 샘플 | 시간 |
+| Stage | Method | Model forward FLOPs / sample | Time |
 |---|---|---:|---:|
-| 학습 | Single-ROI | 8.93 GFLOPs | 71.35 초/에포크 |
-| 학습 | Multi-ROI, 관점 하나 선택 | 8.93 GFLOPs | 73.78 초/에포크 |
-| 추론 | Single-ROI | 8.93 GFLOPs | 44.12 ms/이미지 |
-| 추론 | Multi-ROI, 27개 관점 | 241.08 GFLOPs | 200.04 ms/이미지 |
+| Train | Single-ROI | 8.93 GFLOPs | 71.35 s/epoch |
+| Train | Multi-ROI, one sampled view | 8.93 GFLOPs | 73.78 s/epoch |
+| Inference | Single-ROI | 8.93 GFLOPs | 44.12 ms/image |
+| Inference | Multi-ROI, 27 views | 241.08 GFLOPs | 200.04 ms/image |
 
 - GPU: NVIDIA H100 NVL
-- 학습: BF16, 배치/워커 `128/32`; 추론: FP32
-- 학습 순전파 비용 동일; 추론 순전파 FLOPs **27×**, 측정 지연 **4.53×**
-- 순전파 FLOPs에는 역전파·최적화·전처리 미포함
-- 추론 시간에는 영역 추출·letterbox·텐서 변환·장치 전송·순전파·로짓 평균 포함
-- JPEG 디코딩·모델 로딩 제외; 모바일 실행 시간으로 해석하지 않음
+- 학습: BF16, batch/workers `128/32`; 추론: FP32
+- 학습 forward 비용 동일; inference forward FLOPs **27×**, 측정 latency **4.53×**
+- Forward FLOPs에는 backward·optimizer step·전처리 미포함
+- 추론 시간에는 crop·letterbox·tensor 변환·device 전송·forward·logit average 포함
+- JPEG decoding·모델 로딩 제외; 모바일 실행 시간으로 해석하지 않음
