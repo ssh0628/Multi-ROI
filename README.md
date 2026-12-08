@@ -1,5 +1,7 @@
 # Multi-ROI Decision Fusion
 
+[![Research Portfolio](https://img.shields.io/badge/Research%20Portfolio-0369A1?style=for-the-badge&logo=readthedocs&logoColor=white)](docs/SonSeungHyun_multi-roi_research_portfolio.pdf)
+
 **사용자 ROI의 위치·크기 변화를 고려한 반려견 피부 병변 분류 연구**
 
 - **문제:** ROI 지정 오차, resize에 따른 형태 왜곡, 클래스 불균형
